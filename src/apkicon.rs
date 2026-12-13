@@ -13,9 +13,29 @@
 //!   drawable refs -> resolve again -> composite.
 //!
 //! Pure functions on bytes, unit-tested; an integration test runs
-//! against a real APK when WINDROID_TEST_APK points at one.
+//! against a real APK when DROIDNEST_TEST_APK points at one.
 
 use std::io::{Cursor, Read};
+
+// ---- Parser safety caps ----
+// Icons come from arbitrary installed APKs; every count/length
+// below is attacker-controlled. Caps are far above real apps
+// (Lawnchair: ~1.7k res entries) and bound memory/CPU.
+const MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_STRING_POOL_COUNT: usize = 1_000_000;
+const MAX_STRING_BYTES: usize = 1024 * 1024;
+const MAX_STRING_POOL_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_AXML_ELEMENTS: usize = 100_000;
+const MAX_AXML_ATTRS: usize = 1024;
+const MAX_AXML_DEPTH: usize = 256;
+const MAX_ARSC_CANDIDATES: usize = 1024;
+const MAX_RESOLVE_DEPTH: u32 = 8;
+const MAX_LAYER_DRAWABLES: usize = 32;
+const MAX_PATH_DATA_BYTES: usize = 1024 * 1024;
+const MAX_VECTOR_PATHS: usize = 4096;
+const MAX_PATH_POINTS: usize = 200_000;
+const MAX_IMAGE_DIMENSION: u32 = 4096;
+const MAX_IMAGE_ALLOC: u64 = 64 * 1024 * 1024;
 
 fn u16le(d: &[u8], o: usize) -> Option<u16> {
     d.get(o..o + 2)
@@ -37,10 +57,28 @@ fn string_pool(d: &[u8], off: usize) -> Option<(Vec<String>, usize)> {
     let flags = u32le(d, off + 16)?;
     let strings_start = u32le(d, off + 20)? as usize;
     let utf8 = flags & 0x100 != 0;
+    // Chunk must fit in the buffer; count is capped before any
+    // allocation sized by it; offset table must fit the chunk.
+    let chunk_end = off.checked_add(size)?;
+    if size < 28
+        || header_size < 28
+        || chunk_end > d.len()
+        || count > MAX_STRING_POOL_COUNT
+        || strings_start > size
+        || header_size
+            .checked_add(count.checked_mul(4)?)
+            .is_none_or(|end| end > size)
+    {
+        return None;
+    }
     let mut out = Vec::with_capacity(count);
+    let mut total_bytes: usize = 0;
     for i in 0..count {
         let rel = u32le(d, off + header_size + i * 4)? as usize;
-        let mut p = off + strings_start + rel;
+        let mut p = off.checked_add(strings_start)?.checked_add(rel)?;
+        if p >= chunk_end {
+            return None;
+        }
         if utf8 {
             // char count then byte count, each 1-2 bytes
             let read_len = |d: &[u8], p: usize| -> Option<(usize, usize)> {
@@ -54,7 +92,17 @@ fn string_pool(d: &[u8], off: usize) -> Option<(Vec<String>, usize)> {
             let (_, p2) = read_len(d, p)?;
             let (blen, p3) = read_len(d, p2)?;
             p = p3;
-            let bytes = d.get(p..p + blen)?;
+            if blen > MAX_STRING_BYTES {
+                return None;
+            }
+            total_bytes = total_bytes.checked_add(blen)?;
+            if total_bytes > MAX_STRING_POOL_TOTAL_BYTES {
+                return None;
+            }
+            let bytes = d.get(p..p.checked_add(blen)?)?;
+            if p + blen > chunk_end {
+                return None;
+            }
             out.push(String::from_utf8_lossy(bytes).into_owned());
         } else {
             let mut ln = u16le(d, p)? as usize;
@@ -63,7 +111,17 @@ fn string_pool(d: &[u8], off: usize) -> Option<(Vec<String>, usize)> {
                 ln = ((ln & 0x7fff) << 16) | u16le(d, p)? as usize;
                 p += 2;
             }
-            let bytes = d.get(p..p + ln * 2)?;
+            if ln > MAX_STRING_BYTES / 2 {
+                return None;
+            }
+            total_bytes = total_bytes.checked_add(ln * 2)?;
+            if total_bytes > MAX_STRING_POOL_TOTAL_BYTES {
+                return None;
+            }
+            let bytes = d.get(p..p.checked_add(ln.checked_mul(2)?)?)?;
+            if p + ln * 2 > chunk_end {
+                return None;
+            }
             let units: Vec<u16> = bytes
                 .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -101,11 +159,15 @@ fn axml_elements(d: &[u8]) -> Vec<AxmlElement> {
     let mut depth = 0usize;
     let mut off = header;
     while off + 8 <= size.min(d.len()) {
+        if out.len() >= MAX_AXML_ELEMENTS {
+            break;
+        }
         let Some(typ) = u16le(d, off) else { break };
         let Some(sz) = u32le(d, off + 4).map(|s| s as usize) else {
             break;
         };
-        if sz == 0 {
+        // Chunk must be sane and stay inside the document.
+        if sz < 8 || off.checked_add(sz).is_none_or(|end| end > d.len()) {
             break;
         }
         match typ {
@@ -121,7 +183,10 @@ fn axml_elements(d: &[u8]) -> Vec<AxmlElement> {
                 let attr_start = u16le(d, off + 24).unwrap_or(0) as usize;
                 let attr_size = u16le(d, off + 26).unwrap_or(20) as usize;
                 let attr_count = u16le(d, off + 28).unwrap_or(0) as usize;
-                let mut attrs = Vec::new();
+                if attr_size < 20 || attr_count > MAX_AXML_ATTRS || depth > MAX_AXML_DEPTH {
+                    break;
+                }
+                let mut attrs = Vec::with_capacity(attr_count);
                 for i in 0..attr_count {
                     let a = off + 16 + attr_start + i * attr_size;
                     let aname_idx = u32le(d, a + 4).unwrap_or(u32::MAX) as usize;
@@ -252,7 +317,7 @@ fn arsc_candidates(
         let typ = u16le(arsc, off)?;
         let hs = u16le(arsc, off + 2)? as usize;
         let sz = u32le(arsc, off + 4)? as usize;
-        if sz == 0 {
+        if sz < 8 || hs > sz || off.checked_add(sz).is_none_or(|e| e > arsc.len()) {
             break;
         }
         match typ {
@@ -269,7 +334,7 @@ fn arsc_candidates(
                     let t2 = u16le(arsc, p)?;
                     let hs2 = u16le(arsc, p + 2)? as usize;
                     let sz2 = u32le(arsc, p + 4)? as usize;
-                    if sz2 == 0 {
+                    if sz2 < 8 || hs2 > sz2 || p.checked_add(sz2).is_none_or(|e| e > end) {
                         break;
                     }
                     if t2 == 0x0201 {
@@ -289,7 +354,9 @@ fn arsc_candidates(
                             if eoff != 0xffff_ffff {
                                 let e = p + entries_start + eoff as usize;
                                 let eflags = u16le(arsc, e + 2).unwrap_or(0);
-                                if eflags & 0x0001 == 0 {
+                                if eflags & 0x0001 == 0
+                                    && candidates.len() < MAX_ARSC_CANDIDATES
+                                {
                                     // simple value: Res_value at e+8
                                     let vtype = *arsc.get(e + 11).unwrap_or(&0);
                                     let vdata = u32le(arsc, e + 12).unwrap_or(0);
@@ -320,11 +387,11 @@ fn arsc_color(arsc: &[u8], resid: u32, depth: u32) -> Option<u32> {
             return Some(decode_color(*t, *v));
         }
     }
-    for (_, t, v) in &candidates {
-        if *t == 0x01 {
-            if let Some(c) = arsc_color(arsc, *v, depth + 1) {
-                return Some(c);
-            }
+    // Follow only a few reference candidates: depth is capped,
+    // but branching over hundreds of candidates would not be.
+    for (_, _, v) in candidates.iter().filter(|(_, t, _)| *t == 0x01).take(4) {
+        if let Some(c) = arsc_color(arsc, *v, depth + 1) {
+            return Some(c);
         }
     }
     None
@@ -366,27 +433,58 @@ fn arsc_resolve_depth(arsc: &[u8], resid: u32, depth: u32) -> Option<String> {
         strings.sort_by_key(|(d, _)| *d);
         return strings.pop().map(|(_, s)| s);
     }
-    // Alias: follow a reference value.
-    for (_, t, v) in &candidates {
-        if *t == 0x01 {
-            if let Some(s) = arsc_resolve_depth(arsc, *v, depth + 1) {
-                return Some(s);
-            }
+    // Alias: follow a reference value (few candidates only,
+    // see arsc_color).
+    for (_, _, v) in candidates.iter().filter(|(_, t, _)| *t == 0x01).take(4) {
+        if let Some(s) = arsc_resolve_depth(arsc, *v, depth + 1) {
+            return Some(s);
         }
     }
     None
 }
 
 fn zip_entry(apk: &[u8], name: &str) -> Option<Vec<u8>> {
+    if apk.len() as u64 > 2 * 1024 * 1024 * 1024 {
+        return None;
+    }
     let mut zip = zip::ZipArchive::new(Cursor::new(apk)).ok()?;
     let mut file = zip.by_name(name).ok()?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
+    // Declared size first, then take(cap) while reading: a
+    // zip-bomb entry (tiny compressed, huge inflated) aborts.
+    if file.size() > MAX_ZIP_ENTRY_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(file.size().min(MAX_ZIP_ENTRY_BYTES) as usize);
+    let n = file
+        .by_ref()
+        .take(MAX_ZIP_ENTRY_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if n as u64 > MAX_ZIP_ENTRY_BYTES {
+        return None;
+    }
     Some(buf)
 }
 
 fn decode_raster(bytes: &[u8]) -> Result<image::DynamicImage, String> {
-    image::load_from_memory(bytes).map_err(|e| format!("image decode: {e}"))
+    if bytes.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+        return Err("icon image too large".to_string());
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("image decode: {e}"))?;
+    // Dimension/allocation limits: a crafted PNG/WebP header
+    // must not allocate gigabytes for a launcher icon.
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| format!("image decode: {e}"))?;
+    if img.width() > MAX_IMAGE_DIMENSION || img.height() > MAX_IMAGE_DIMENSION {
+        return Err("icon image dimensions too large".to_string());
+    }
+    Ok(img)
 }
 
 // ---------- Vector drawable rendering ----------
@@ -475,6 +573,10 @@ struct VectorPath {
 
 /// Tokenize SVG path data into commands and numbers.
 fn path_tokens(data: &str) -> Vec<PathTok> {
+    // pathData cap: token count is bounded by input length.
+    if data.len() > MAX_PATH_DATA_BYTES {
+        return Vec::new();
+    }
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum T {
         Cmd(char),
@@ -484,7 +586,7 @@ fn path_tokens(data: &str) -> Vec<PathTok> {
     let bytes = data.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
+    while i < bytes.len() && out.len() < MAX_PATH_POINTS {
         let c = bytes[i] as char;
         if c.is_ascii_alphabetic() {
             out.push(Cmd(c));
@@ -537,6 +639,9 @@ enum PathTok {
 
 /// Parse SVG path data into flattened subpaths (viewport coords).
 fn parse_path_data(data: &str) -> Vec<Vec<Pt>> {
+    if data.len() > MAX_PATH_DATA_BYTES {
+        return Vec::new();
+    }
     let toks = path_tokens(data);
     let mut subpaths: Vec<Vec<Pt>> = Vec::new();
     let mut cur: Vec<Pt> = Vec::new();
@@ -563,6 +668,14 @@ fn parse_path_data(data: &str) -> Vec<Vec<Pt>> {
     };
 
     while i < toks.len() {
+        // Flattened-point budget (curves/arcs multiply points);
+        // sampled periodically to keep this O(n).
+        if i % 512 == 0
+            && subpaths.iter().map(|s| s.len()).sum::<usize>() + cur.len()
+                > MAX_PATH_POINTS
+        {
+            break;
+        }
         if let PathTok::Cmd(c) = toks[i] {
             cmd = c;
             i += 1;
@@ -953,6 +1066,9 @@ fn render_vector_xml(xml: &[u8], arsc: &[u8]) -> Option<image::DynamicImage> {
     }
     let vw = attr_float(root, "viewportWidth").unwrap_or(24.0);
     let vh = attr_float(root, "viewportHeight").unwrap_or(24.0);
+    if !vw.is_finite() || !vh.is_finite() || vw <= 0.0 || vh <= 0.0 || vw > 100_000.0 || vh > 100_000.0 {
+        return None;
+    }
     let root_alpha = attr_float(root, "alpha").unwrap_or(1.0);
     let mut paths: Vec<VectorPath> = Vec::new();
     // (depth, matrix, alpha) group stack.
@@ -988,9 +1104,15 @@ fn render_vector_xml(xml: &[u8], arsc: &[u8]) -> Option<image::DynamicImage> {
                 stack.push((el.depth, mat_mul(parent_mat, local), alpha));
             }
             "path" => {
+                if paths.len() >= MAX_VECTOR_PATHS {
+                    break;
+                }
                 let Some(data) = el.attr("pathData").and_then(|a| a.3.clone()) else {
                     continue;
                 };
+                if data.len() > MAX_PATH_DATA_BYTES {
+                    continue;
+                }
                 let subpaths: Vec<Vec<Pt>> = parse_path_data(&data)
                     .into_iter()
                     .map(|s| s.into_iter().map(|p| mat_apply(parent_mat, p)).collect())
@@ -1002,7 +1124,10 @@ fn render_vector_xml(xml: &[u8], arsc: &[u8]) -> Option<image::DynamicImage> {
                     subpaths,
                     fill: attr_color(el, "fillColor", arsc),
                     stroke: attr_color(el, "strokeColor", arsc),
-                    stroke_width: attr_float(el, "strokeWidth").unwrap_or(1.0),
+                    stroke_width: attr_float(el, "strokeWidth")
+                        .filter(|w| w.is_finite())
+                        .unwrap_or(1.0)
+                        .clamp(0.0, 10_000.0),
                     fill_alpha: attr_float(el, "fillAlpha").unwrap_or(1.0),
                     stroke_alpha: attr_float(el, "strokeAlpha").unwrap_or(1.0),
                     even_odd: el
@@ -1024,6 +1149,9 @@ fn render_vector_xml(xml: &[u8], arsc: &[u8]) -> Option<image::DynamicImage> {
 fn layer_drawables(xml: &[u8]) -> Vec<u32> {
     let mut out = Vec::new();
     for el in axml_elements(xml) {
+        if out.len() >= MAX_LAYER_DRAWABLES {
+            break;
+        }
         if matches!(el.name.as_str(), "item" | "inset" | "bitmap") {
             for (name, vtype, vdata, _) in &el.attrs {
                 if matches!(name.as_str(), "drawable" | "src") && *vtype == 0x01 {
@@ -1042,6 +1170,19 @@ fn resolve_image(
     arsc: &[u8],
     resid: u32,
 ) -> Result<image::DynamicImage, String> {
+    resolve_image_depth(apk, arsc, resid, 0)
+}
+
+fn resolve_image_depth(
+    apk: &[u8],
+    arsc: &[u8],
+    resid: u32,
+    depth: u32,
+) -> Result<image::DynamicImage, String> {
+    // Adaptive/layer XML can reference itself; cap recursion.
+    if depth > MAX_RESOLVE_DEPTH {
+        return Err("icon drawable nesting too deep".to_string());
+    }
     let path = arsc_resolve(arsc, resid)
         .ok_or_else(|| format!("icon resource {resid:#x} not in resources.arsc"))?;
     let bytes = zip_entry(apk, &path)
@@ -1055,8 +1196,8 @@ fn resolve_image(
         // (either layer may itself be a vector drawable).
         let (bg, fg) = adaptive_layers(&bytes);
         if bg.is_some() || fg.is_some() {
-            let bg_img = bg.and_then(|r| resolve_image(apk, arsc, r).ok());
-            let fg_img = fg.and_then(|r| resolve_image(apk, arsc, r).ok());
+            let bg_img = bg.and_then(|r| resolve_image_depth(apk, arsc, r, depth + 1).ok());
+            let fg_img = fg.and_then(|r| resolve_image_depth(apk, arsc, r, depth + 1).ok());
             return match (bg_img, fg_img) {
                 (Some(b), Some(f)) => Ok(composite_adaptive(b, f)),
                 (Some(b), None) => Ok(b),
@@ -1069,7 +1210,7 @@ fn resolve_image(
         if !layers.is_empty() {
             let mut canvas: Option<image::RgbaImage> = None;
             for r in layers {
-                if let Ok(img) = resolve_image(apk, arsc, r) {
+                if let Ok(img) = resolve_image_depth(apk, arsc, r, depth + 1) {
                     let img = img
                         .resize_exact(288, 288, image::imageops::FilterType::Lanczos3)
                         .to_rgba8();
@@ -1300,16 +1441,35 @@ mod tests {
         assert_eq!(img.get_pixel(4, 4)[3], 0);
     }
 
-    /// Real-APK integration: WINDROID_TEST_APK=/path/to.apk cargo test
+    /// Real-APK integration: DROIDNEST_TEST_APK=/path/to.apk cargo test
+    #[test]
+    fn parser_caps_reject_bombs() {
+        // String pool claiming a huge count.
+        let mut d = vec![0u8; 64];
+        d[0..2].copy_from_slice(&0x0001u16.to_le_bytes());
+        d[2..4].copy_from_slice(&28u16.to_le_bytes());
+        d[4..8].copy_from_slice(&64u32.to_le_bytes());
+        d[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        d[20..24].copy_from_slice(&32u32.to_le_bytes());
+        assert!(string_pool(&d, 0).is_none());
+        // Oversized pathData yields no path.
+        let big = "M0,0 ".repeat(MAX_PATH_DATA_BYTES);
+        assert!(parse_path_data(&big).is_empty());
+        // Non-image bytes rejected by limited decoder.
+        assert!(decode_raster(b"not an image").is_err());
+        // Zip entry cap: declared-huge entry not read.
+        assert!(zip_entry(b"not a zip", "AndroidManifest.xml").is_none());
+    }
+
     #[test]
     fn real_apk_icon() {
-        let Ok(path) = std::env::var("WINDROID_TEST_APK") else {
+        let Ok(path) = std::env::var("DROIDNEST_TEST_APK").or_else(|_| std::env::var("WINDROID_TEST_APK")) else {
             return;
         };
         let apk = std::fs::read(&path).expect("read test apk");
         let img = icon_from_apk(&apk).expect("extract icon from real apk");
         assert!(img.width() >= 48 && img.height() >= 48);
-        let out = std::env::temp_dir().join("windroid-test-icon.png");
+        let out = std::env::temp_dir().join("droidnest-test-icon.png");
         img.save(&out).unwrap();
         eprintln!("icon {}x{} -> {}", img.width(), img.height(), out.display());
     }

@@ -14,10 +14,25 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+/// Hard ceiling for any single downloaded file (runtime package,
+/// Google component, APK). The largest legitimate file is the
+/// ~1.4 GB runtime zip; 8 GiB leaves generous headroom while a
+/// hostile/broken server cannot fill the disk.
+pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Cap for JSON/XML metadata bodies (GitHub release, Google repo).
+pub(crate) const MAX_API_BODY_BYTES: u64 = 16 * 1024 * 1024;
+
 pub(crate) fn agent() -> ureq::Agent {
     // ureq defaults to the Rustls provider; we compiled native-tls
     // (Windows SChannel), so select it explicitly.
+    // https_only: no plaintext fetch and no redirect downgrade to
+    // http, for every caller (runtime, Google, Lawnchair, Magisk,
+    // update check). http_status_as_error off: callers check the
+    // status themselves (206/416 resume handling needs the raw
+    // status, not an opaque error).
     ureq::Agent::config_builder()
+        .https_only(true)
+        .http_status_as_error(false)
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::NativeTls)
@@ -25,6 +40,98 @@ pub(crate) fn agent() -> ureq::Agent {
         )
         .build()
         .new_agent()
+}
+
+/// Validate an https URL: scheme exactly https, a plain DNS host
+/// (optionally restricted to `allowed_hosts`), no userinfo, no
+/// non-443 port, no whitespace/control/quote/backslash anywhere,
+/// and `%` only as a well-formed %XX escape. Returns the host.
+pub(crate) fn validate_https_url(
+    url: &str,
+    allowed_hosts: Option<&[&str]>,
+) -> Result<String, String> {
+    let bad = || "invalid or non-https URL".to_string();
+    if url.len() > 4096
+        || url.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '\\' | '<' | '>' | '^' | '|' | '{' | '}')
+        })
+    {
+        return Err(bad());
+    }
+    // `%` must be a %XX escape, never a bare percent (cmd/env
+    // expansion bait, malformed encoding).
+    let bytes = url.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return Err(bad());
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(bad)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(bad());
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            (h, Some(p))
+        }
+        _ => (authority, None),
+    };
+    if port.is_some_and(|p| p != "443") {
+        return Err(bad());
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with(['.', '-'])
+        || host.ends_with('-')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        || !host.contains('.')
+    {
+        return Err(bad());
+    }
+    if let Some(allowed) = allowed_hosts {
+        if !allowed.iter().any(|a| *a == host) {
+            return Err(bad());
+        }
+    }
+    Ok(host)
+}
+
+fn valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parse `Content-Range: bytes <start>-<end>/<total|*>`.
+fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = v.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total.trim() == "*" {
+        None
+    } else {
+        Some(total.trim().parse().ok()?)
+    };
+    Some((start, end, total))
 }
 
 /// Progress snapshot for the UI: bytes done, total if known,
@@ -59,6 +166,33 @@ pub fn download_resumable(
     expected_sha256: Option<&str>,
     progress: &dyn Fn(Progress),
 ) -> Result<PathBuf, String> {
+    download_resumable_inner(url, dest, expected_size, expected_sha256, progress, true)
+}
+
+fn download_resumable_inner(
+    url: &str,
+    dest: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    progress: &dyn Fn(Progress),
+    may_restart: bool,
+) -> Result<PathBuf, String> {
+    // https only, always: custom runtime URLs included. A plain
+    // http link is rejected before any request is made.
+    validate_https_url(url, None)
+        .map_err(|e| log_fill(&log_fill(&log_strings().err_failed, "what", "download"), "error", &e))?;
+    if let Some(size) = expected_size {
+        if size == 0 || size > MAX_DOWNLOAD_BYTES {
+            return Err(log_strings().err_size_mismatch);
+        }
+    }
+    if let Some(want) = expected_sha256 {
+        // A malformed digest must fail closed, never silently
+        // degrade to "no verification".
+        if !valid_sha256_hex(want) {
+            return Err(log_strings().err_checksum);
+        }
+    }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| log_fill(&log_fill(&log_strings().err_create, "what", "download"), "error", &e.to_string()))?;
@@ -66,31 +200,131 @@ pub fn download_resumable(
     // Append, don't replace the extension: runtime.zip.part-00 and
     // part-01 must not share one .part file.
     let part = PathBuf::from(format!("{}.part", dest.display()));
+    // A symlinked .part would let the download write through to
+    // an arbitrary file; never resume through one.
+    if part
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = std::fs::remove_file(&part);
+    }
     let mut have = part.metadata().map(|m| m.len()).unwrap_or(0);
+    if have > MAX_DOWNLOAD_BYTES {
+        let _ = std::fs::remove_file(&part);
+        have = 0;
+    }
     if let Some(size) = expected_size {
         if have > size {
             // Longer than the real file: corrupt, start over.
+            let _ = std::fs::remove_file(&part);
+            have = 0;
+        } else if have == size && have > 0 {
+            // Already complete (e.g. crashed before rename):
+            // verify and finalize instead of asking the server
+            // for a range past EOF (416) and re-downloading.
+            let ok = match expected_sha256 {
+                Some(want) => sha256_file(&part)
+                    .map(|got| got.eq_ignore_ascii_case(want))
+                    .unwrap_or(false),
+                None => true,
+            };
+            if ok {
+                let _ = std::fs::remove_file(dest);
+                std::fs::rename(&part, dest).map_err(|e| {
+                    log_fill(
+                        &log_fill(&log_strings().err_write, "what", &dest.display().to_string()),
+                        "error",
+                        &e.to_string(),
+                    )
+                })?;
+                progress(Progress { done: have, total: expected_size, speed: 0 });
+                return Ok(dest.to_path_buf());
+            }
             let _ = std::fs::remove_file(&part);
             have = 0;
         }
     }
 
     let agent = agent();
-    let mut req = agent.get(url).header("User-Agent", "DroidNest/1.0.0");
+    let mut req = agent.get(url).header("User-Agent", "DroidNest/1.1.0");
     if have > 0 {
         req = req.header("Range", &format!("bytes={have}-"));
     }
     let mut resp = req.call().map_err(|e| log_fill(&log_fill(&log_strings().err_failed, "what", "download"), "error", &e.to_string()))?;
     let status = resp.status().as_u16();
+    if status == 416 && have > 0 && may_restart {
+        // Range not satisfiable: our .part does not match the
+        // server's file (changed/truncated upstream). Drop it
+        // and restart once from zero instead of failing forever.
+        drop(resp);
+        let _ = std::fs::remove_file(&part);
+        return download_resumable_inner(
+            url,
+            dest,
+            expected_size,
+            expected_sha256,
+            progress,
+            false,
+        );
+    }
     let resumed = status == 206 && have > 0;
     if status != 200 && !resumed {
         return Err(log_fill(&log_strings().err_http, "status", &status.to_string()));
     }
+    let body_len = resp.body().content_length();
+    if resumed {
+        // A 206 must prove it continues exactly where our .part
+        // ends; otherwise appending splices two different files.
+        let cr = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range);
+        let range_len_ok = match (cr, body_len) {
+            (Some((start, end, _)), Some(bl)) => end - start + 1 == bl,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let total_ok = match (cr, expected_size) {
+            (Some((_, _, Some(t))), Some(size)) => t == size,
+            (Some((_, _, Some(t))), None) => t <= MAX_DOWNLOAD_BYTES,
+            (Some(_), _) => true,
+            _ => false,
+        };
+        if cr.map(|(start, _, _)| start) != Some(have) || !range_len_ok || !total_ok {
+            drop(resp);
+            let _ = std::fs::remove_file(&part);
+            if may_restart {
+                return download_resumable_inner(
+                    url,
+                    dest,
+                    expected_size,
+                    expected_sha256,
+                    progress,
+                    false,
+                );
+            }
+            return Err(log_strings().err_size_mismatch);
+        }
+    }
     if !resumed {
         have = 0; // server ignored Range; full body follows
     }
-    let body_len = resp.body().content_length();
     let total = expected_size.or_else(|| body_len.map(|b| b + have));
+    // Download cap: exact expected size when known, else the
+    // declared total, else the hard ceiling. Overshoot aborts
+    // (and the oversized .part is deleted, never resumed).
+    let cap = total
+        .map(|t| t.min(MAX_DOWNLOAD_BYTES))
+        .unwrap_or(MAX_DOWNLOAD_BYTES);
+    if total.is_some_and(|t| t > MAX_DOWNLOAD_BYTES)
+        || body_len.is_some_and(|b| have + b > cap)
+    {
+        drop(resp);
+        let _ = std::fs::remove_file(&part);
+        return Err(log_strings().err_size_mismatch);
+    }
 
     let mut file = if resumed {
         std::fs::OpenOptions::new()
@@ -104,7 +338,6 @@ pub fn download_resumable(
     let mut reader = resp.body_mut().as_reader();
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = have;
-    let start = std::time::Instant::now();
     let mut last_report = std::time::Instant::now();
     let mut last_done = done;
     let mut speed: u64 = 0;
@@ -115,6 +348,12 @@ pub fn download_resumable(
             .map_err(|e| log_fill(&log_strings().err_download_interrupted, "error", &e.to_string()))?;
         if n == 0 {
             break;
+        }
+        if done + n as u64 > cap {
+            // Abort on overshoot without writing the excess.
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            return Err(log_strings().err_size_mismatch);
         }
         file.write_all(&buf[..n])
             .map_err(|e| log_fill(&log_fill(&log_strings().err_write, "what", &part.display().to_string()), "error", &e.to_string()))?;
@@ -130,7 +369,6 @@ pub fn download_resumable(
     }
     file.flush().ok();
     drop(file);
-    let _ = start;
 
     // Completeness: exact size when known, never a guessed minimum.
     if let Some(size) = total {
@@ -191,6 +429,13 @@ pub fn download_to(
     dest: &Path,
     progress: &dyn Fn(u8),
 ) -> Result<PathBuf, String> {
+    // Only caller is the Lawnchair APK from its official GitHub
+    // release. No digest is published in a form we can pin here,
+    // so pin the origin instead: https + github.com exactly
+    // (redirects stay https via the agent), size capped by
+    // download_resumable.
+    validate_https_url(url, Some(&["github.com"]))
+        .map_err(|e| log_fill(&log_fill(&log_strings().err_failed, "what", "download"), "error", &e))?;
     download_resumable(url, dest, None, None, &|p| progress(p.pct()))
 }
 
@@ -227,62 +472,126 @@ pub fn runtime_asset_base() -> &'static str {
 pub fn fetch_runtime_parts() -> Result<Vec<RuntimePart>, String> {
     let mut resp = agent()
         .get(RELEASE_API)
-        .header("User-Agent", "DroidNest/1.0.0")
+        .header("User-Agent", "DroidNest/1.1.0")
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| log_fill(&log_strings().err_release, "error", &e.to_string()))?;
+    if resp.status().as_u16() != 200 {
+        return Err(log_fill(
+            &log_strings().err_http,
+            "status",
+            &resp.status().as_u16().to_string(),
+        ));
+    }
     let body = resp
         .body_mut()
+        .with_config()
+        .limit(4 * 1024 * 1024)
         .read_to_string()
         .map_err(|e| log_fill(&log_strings().err_release, "error", &e.to_string()))?;
     parse_runtime_parts(&body)
 }
 
 pub fn parse_runtime_parts(json: &str) -> Result<Vec<RuntimePart>, String> {
+    if json.len() as u64 > MAX_API_BODY_BYTES {
+        return Err(log_fill(&log_strings().err_release, "error", "release metadata too large"));
+    }
     let v: serde_json::Value =
         serde_json::from_str(json).map_err(|e| log_fill(&log_strings().err_release, "error", &e.to_string()))?;
     let assets = v
         .get("assets")
         .and_then(|a| a.as_array())
         .ok_or_else(|| log_fill(&log_strings().err_release, "error", "no assets"))?;
-    let mut parts: Vec<RuntimePart> = Vec::new();
+    if assets.len() > 512 {
+        return Err(log_fill(&log_strings().err_release, "error", "too many assets"));
+    }
+    let base = runtime_asset_base();
+    // (part index; None = single zip, part)
+    let mut found: Vec<(Option<u32>, RuntimePart)> = Vec::new();
     for a in assets {
         let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
-        let base = runtime_asset_base();
-        let is_runtime = name == base
-            || name.starts_with(&format!("{base}.part-"));
-        if !is_runtime {
-            continue;
+        // Filename validation: exactly the base name, or
+        // `<base>.part-NN` with a 2-3 digit index. Anything else
+        // claiming to be a runtime asset (path separators, ADS
+        // colon, trailing dot/space, odd suffix) is rejected,
+        // never joined onto the exe folder.
+        let index: Option<Option<u32>> = if name == base {
+            Some(None)
+        } else if let Some(suffix) = name
+            .strip_prefix(base)
+            .and_then(|r| r.strip_prefix(".part-"))
+        {
+            if (2..=3).contains(&suffix.len())
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+            {
+                suffix.parse::<u32>().ok().map(Some)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(index) = index else { continue };
+        if found.iter().any(|(i, p)| *i == index || p.name == name) {
+            return Err(log_fill(&log_strings().err_release, "error", "duplicate runtime asset"));
         }
         let url = a
             .get("browser_download_url")
             .and_then(|u| u.as_str())
             .unwrap_or("")
             .to_string();
+        // Official package: https on github.com only.
+        validate_https_url(&url, Some(&["github.com"]))
+            .map_err(|e| log_fill(&log_strings().err_release, "error", &e))?;
         let size = a.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+        if size == 0 || size > MAX_DOWNLOAD_BYTES {
+            return Err(log_fill(&log_strings().err_release, "error", "bad runtime asset size"));
+        }
+        // Digest fail-closed: GitHub publishes sha256 for release
+        // assets; a runtime asset without a well-formed digest
+        // is not downloaded unverified.
         let sha256 = a
             .get("digest")
             .and_then(|d| d.as_str())
             .and_then(|d| d.strip_prefix("sha256:"))
-            .map(|s| s.to_string());
-        if !url.is_empty() && size > 0 {
-            parts.push(RuntimePart {
+            .filter(|d| valid_sha256_hex(d))
+            .map(|d| d.to_ascii_lowercase());
+        let Some(sha256) = sha256 else {
+            return Err(log_fill(&log_strings().err_release, "error", "runtime asset missing sha256 digest"));
+        };
+        found.push((
+            index,
+            RuntimePart {
                 name: name.to_string(),
                 url,
                 size,
-                sha256,
-            });
-        }
+                sha256: Some(sha256),
+            },
+        ));
     }
-    // Single zip wins; otherwise split parts in name order.
-    if let Some(single) = parts.iter().find(|p| p.name == runtime_asset_base()) {
+    // Single zip wins; otherwise split parts must be contiguous
+    // from part-00 with no gaps or duplicates.
+    if let Some((_, single)) = found.iter().find(|(i, _)| i.is_none()) {
         return Ok(vec![single.clone()]);
     }
-    parts.sort_by(|a, b| a.name.cmp(&b.name));
-    if parts.is_empty() {
+    if found.is_empty() {
         return Err(log_strings().err_no_asset);
     }
-    Ok(parts)
+    if found.len() > 256 {
+        return Err(log_fill(&log_strings().err_release, "error", "too many runtime parts"));
+    }
+    found.sort_by_key(|(i, _)| *i);
+    let mut total: u64 = 0;
+    for (expect, (index, part)) in found.iter().enumerate() {
+        if *index != Some(expect as u32) {
+            return Err(log_fill(&log_strings().err_release, "error", "runtime parts not contiguous"));
+        }
+        total = total
+            .checked_add(part.size)
+            .filter(|t| *t <= MAX_DOWNLOAD_BYTES)
+            .ok_or_else(|| log_fill(&log_strings().err_release, "error", "runtime package too large"))?;
+    }
+    Ok(found.into_iter().map(|(_, p)| p).collect())
 }
 
 // ---- Google official runtime components (Linux / macOS) ----
@@ -305,14 +614,42 @@ pub struct GoogleComponent {
 
 #[cfg_attr(windows, allow(dead_code))]
 fn fetch_text(url: &str) -> Result<String, String> {
+    // Google repository XML only: https + dl.google.com pinned.
+    validate_https_url(url, Some(&["dl.google.com"]))
+        .map_err(|e| log_fill(&log_strings().err_release, "error", &e))?;
     let mut resp = agent()
         .get(url)
-        .header("User-Agent", "DroidNest/1.0.0")
+        .header("User-Agent", "DroidNest/1.1.0")
         .call()
         .map_err(|e| log_fill(&log_strings().err_release, "error", &e.to_string()))?;
+    if resp.status().as_u16() != 200 {
+        return Err(log_fill(
+            &log_strings().err_http,
+            "status",
+            &resp.status().as_u16().to_string(),
+        ));
+    }
     resp.body_mut()
+        .with_config()
+        .limit(MAX_API_BODY_BYTES)
         .read_to_string()
         .map_err(|e| log_fill(&log_strings().err_release, "error", &e.to_string()))
+}
+
+/// A plain archive filename from Google's XML: no separators,
+/// no `..`, no colon/ADS, no trailing dot/space, `.zip` only.
+/// It is joined onto the download folder, so it must never be
+/// able to escape it.
+fn valid_google_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name.ends_with(".zip")
+        && !name.starts_with('.')
+        && !name.ends_with(['.', ' '])
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// Pick the stable archive for `package` matching host-os/arch
@@ -372,7 +709,7 @@ pub fn parse_google_archive(
                 continue;
             };
             let url = url.trim().to_string();
-            if url.is_empty() || size == 0 {
+            if !valid_google_filename(&url) || size == 0 || size > MAX_DOWNLOAD_BYTES {
                 continue;
             }
             if best.as_ref().map(|(r, _, _)| revision > *r).unwrap_or(true) {
@@ -415,9 +752,12 @@ pub fn fetch_google_components() -> Result<Vec<GoogleComponent>, String> {
         let arch = if package == "emulator" { host_arch } else { None };
         let (file, size) = parse_google_archive(&repo, package, host_os, arch)
             .ok_or_else(|| log_strings().err_no_asset)?;
+        let url = format!("https://dl.google.com/android/repository/{file}");
+        validate_https_url(&url, Some(&["dl.google.com"]))
+            .map_err(|e| log_fill(&log_strings().err_release, "error", &e))?;
         out.push(GoogleComponent {
             name: file.clone(),
-            url: format!("https://dl.google.com/android/repository/{file}"),
+            url,
             size,
         });
     }
@@ -428,11 +768,14 @@ pub fn fetch_google_components() -> Result<Vec<GoogleComponent>, String> {
     let package = format!("system-images;android-34;google_apis_playstore;{abi}");
     let (file, size) = parse_google_archive(&sys_xml, &package, host_os, None)
         .ok_or_else(|| log_strings().err_no_asset)?;
+    let url = format!(
+        "https://dl.google.com/android/repository/sys-img/google_apis_playstore/{file}"
+    );
+    validate_https_url(&url, Some(&["dl.google.com"]))
+        .map_err(|e| log_fill(&log_strings().err_release, "error", &e))?;
     out.push(GoogleComponent {
         name: file.clone(),
-        url: format!(
-            "https://dl.google.com/android/repository/sys-img/google_apis_playstore/{file}"
-        ),
+        url,
         size,
     });
     Ok(out)
@@ -448,17 +791,17 @@ mod tests {
         let base = runtime_asset_base();
         let json = format!(
             r#"{{"assets":[
-            {{"name":"WinDroid-Setup.exe","size":10,"browser_download_url":"https://x/s","digest":"sha256:aa"}},
-            {{"name":"runtime-otheros.zip.part-00","size":999,"browser_download_url":"https://x/win","digest":"sha256:ww"}},
-            {{"name":"{base}.part-01","size":200,"browser_download_url":"https://x/1","digest":"sha256:bb"}},
-            {{"name":"{base}.part-00","size":300,"browser_download_url":"https://x/0","digest":"sha256:cc"}}
+            {{"name":"WinDroid-Setup.exe","size":10,"browser_download_url":"https://github.com/x/s","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            {{"name":"runtime-otheros.zip.part-00","size":999,"browser_download_url":"https://github.com/x/win","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            {{"name":"{base}.part-01","size":200,"browser_download_url":"https://github.com/x/1","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+            {{"name":"{base}.part-00","size":300,"browser_download_url":"https://github.com/x/0","digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}
         ]}}"#
         );
         let parts = parse_runtime_parts(&json).unwrap();
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].name, format!("{base}.part-00"));
         assert_eq!(parts[0].size, 300);
-        assert_eq!(parts[0].sha256.as_deref(), Some("cc"));
+        assert_eq!(parts[0].sha256.as_deref(), Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"));
     }
 
     #[test]
@@ -466,8 +809,8 @@ mod tests {
         let base = runtime_asset_base();
         let json = format!(
             r#"{{"assets":[
-            {{"name":"{base}.part-00","size":300,"browser_download_url":"https://x/0"}},
-            {{"name":"{base}","size":500,"browser_download_url":"https://x/z"}}
+            {{"name":"{base}.part-00","size":300,"browser_download_url":"https://github.com/x/0","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            {{"name":"{base}","size":500,"browser_download_url":"https://github.com/x/z","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
         ]}}"#
         );
         let parts = parse_runtime_parts(&json).unwrap();
@@ -477,7 +820,7 @@ mod tests {
 
     #[test]
     fn sha256_known_vector() {
-        let dir = std::env::temp_dir().join("windroid-sha-test");
+        let dir = std::env::temp_dir().join("droidnest-sha-test");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("abc.bin");
         std::fs::write(&p, b"abc").unwrap();
@@ -518,5 +861,50 @@ mod tests {
         let mac = parse_google_archive(xml, "emulator", "macosx", Some("aarch64")).unwrap();
         assert_eq!(mac.0, "emulator-darwin_aarch64-17110731.zip");
         assert!(parse_google_archive(xml, "emulator", "windows", Some("x64")).is_none());
+    }
+
+    #[test]
+    fn metadata_validation_fails_closed() {
+        let base = runtime_asset_base();
+        let d = "d".repeat(64);
+        let mk = |name: &str, url: &str, digest: Option<&str>| {
+            let dg = digest
+                .map(|x| format!(r#","digest":"sha256:{x}""#))
+                .unwrap_or_default();
+            format!(
+                r#"{{"assets":[{{"name":"{name}","size":100,"browser_download_url":"{url}"{dg}}}]}}"#
+            )
+        };
+        // http, wrong host, missing/short digest: all rejected.
+        assert!(parse_runtime_parts(&mk(&base, "http://github.com/x/z", Some(&d))).is_err());
+        assert!(parse_runtime_parts(&mk(&base, "https://evil.example.com/z", Some(&d))).is_err());
+        assert!(parse_runtime_parts(&mk(&base, "https://github.com/x/z", None)).is_err());
+        assert!(parse_runtime_parts(&mk(&base, "https://github.com/x/z", Some("abcd"))).is_err());
+        // Gap in part numbering (only part-01) rejected.
+        assert!(parse_runtime_parts(&mk(
+            &format!("{base}.part-01"),
+            "https://github.com/x/1",
+            Some(&d)
+        ))
+        .is_err());
+        // Traversal-ish names are not runtime assets at all.
+        assert!(parse_runtime_parts(&mk(
+            &format!("../{base}"),
+            "https://github.com/x/z",
+            Some(&d)
+        ))
+        .is_err());
+        // URL validator basics.
+        assert!(validate_https_url("https://github.com/a%20b", Some(&["github.com"])).is_ok());
+        assert!(validate_https_url("https://github.com/%PATH%", None).is_err());
+        assert!(validate_https_url("https://user@github.com/", None).is_err());
+        assert!(validate_https_url("https://github.com:8443/", None).is_err());
+        assert!(validate_https_url("http://github.com/", None).is_err());
+        assert_eq!(
+            parse_content_range("bytes 100-199/500"),
+            Some((100, 199, Some(500)))
+        );
+        assert_eq!(parse_content_range("bytes 100-199/*"), Some((100, 199, None)));
+        assert_eq!(parse_content_range("bytes */500"), None);
     }
 }

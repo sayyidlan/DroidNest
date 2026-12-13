@@ -27,14 +27,22 @@ pub const GPU_MODES: [&str; 4] = ["host", "angle_indirect", "swangle", "software
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
-    /// Index into RESOLUTIONS.
+    /// Index into RESOLUTIONS. Core fields carry serde defaults
+    /// matching `Settings::default`, so a partial/older file
+    /// loads with sane values instead of failing the whole parse.
+    #[serde(default = "default_resolution")]
     pub resolution: usize,
     /// One of GPU_MODES.
+    #[serde(default = "default_gpu")]
     pub gpu: String,
     /// Apply maximum Android font scale (1.30) after boot.
+    #[serde(default = "default_true")]
     pub max_font: bool,
+    #[serde(default = "default_memory_mb")]
     pub memory_mb: u32,
+    #[serde(default = "default_cores")]
     pub cores: u32,
+    #[serde(default = "default_data_mb")]
     pub data_mb: u32,
     /// Theme auto-switch by local time (07:00-19:00 暖阳， else 深夜）.
     #[serde(default = "default_true")]
@@ -100,11 +108,12 @@ pub struct Settings {
     /// debug.hwui.renderer after boot.
     #[serde(default = "default_quality")]
     pub render_quality: usize,
-    /// Two-way clipboard sync while Android runs.
-    #[serde(default = "default_true")]
+    /// Two-way clipboard sync while Android runs. Opt-in:
+    /// missing from an older file means off, as in `Default`.
+    #[serde(default)]
     pub clipboard_sync: bool,
-    /// Forward Android notifications to host.
-    #[serde(default = "default_true")]
+    /// Forward Android notifications to host. Opt-in, as above.
+    #[serde(default)]
     pub notifications: bool,
     /// Apply proxy to Android on boot / when applied in Lab.
     #[serde(default)]
@@ -117,11 +126,19 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub gamepad: bool,
     /// Last simulated location.
-    #[serde(default)]
+    #[serde(default = "default_geo_lat")]
     pub geo_lat: f64,
-    #[serde(default)]
+    #[serde(default = "default_geo_lon")]
     pub geo_lon: f64,
 }
+
+fn default_resolution() -> usize { 3 } // 1080x1920
+fn default_gpu() -> String { "host".to_string() }
+fn default_memory_mb() -> u32 { 4096 }
+fn default_cores() -> u32 { 4 }
+fn default_data_mb() -> u32 { 6144 }
+fn default_geo_lat() -> f64 { 39.9042 }
+fn default_geo_lon() -> f64 { 116.4074 }
 
 fn default_language() -> String {
     "en".to_string()
@@ -169,8 +186,8 @@ impl Default for Settings {
             camera_default_migrated: true,
             vulkan: true,
             render_quality: 1,
-            clipboard_sync: true,
-            notifications: true,
+            clipboard_sync: false,
+            notifications: false,
             proxy_enabled: false,
             proxy_host: default_proxy_host(),
             proxy_port: default_proxy_port(),
@@ -188,10 +205,20 @@ impl Settings {
 
     pub fn load() -> Self {
         let path = data_dir().join("rust-settings.json");
-        let mut s: Settings = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let mut s: Settings = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(s) => s,
+                Err(_) => {
+                    // Quarantine the unparseable file instead of
+                    // silently overwriting it with defaults on the
+                    // next save — the user's settings stay
+                    // recoverable by hand.
+                    quarantine_bad(&path);
+                    Settings::default()
+                }
+            },
+            Err(_) => Settings::default(),
+        };
         if !GPU_MODES.contains(&s.gpu.as_str()) {
             s.gpu = "host".to_string();
         }
@@ -227,9 +254,65 @@ impl Settings {
         let dir = data_dir();
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(dir.join("rust-settings.json"), text);
+            // Atomic temp+rename: a crash/power loss mid-save
+            // must not leave a truncated settings file.
+            let _ = atomic_write(&dir.join("rust-settings.json"), text.as_bytes());
         }
     }
+}
+
+/// Move an unparseable settings file aside as
+/// `rust-settings.json.bad` (timestamped if that already
+/// exists, so an earlier quarantined file is never clobbered).
+fn quarantine_bad(path: &std::path::Path) {
+    let bad = PathBuf::from(format!("{}.bad", path.display()));
+    let dest = if bad.exists() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        PathBuf::from(format!("{}.bad-{stamp}", path.display()))
+    } else {
+        bad
+    };
+    let _ = std::fs::rename(path, dest);
+}
+
+/// Write `bytes` to `path` atomically: hidden temp file in the
+/// same directory, fsync, then rename over the destination.
+/// Shared by settings save and the shared-folder sync state.
+pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!(".{name}.tmp-{}-{n}", std::process::id());
+    let temp = match parent {
+        Some(parent) => parent.join(&temp_name),
+        None => PathBuf::from(&temp_name),
+    };
+    let result = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Per-user data dir — see platform::data_dir for the per-OS
@@ -272,5 +355,44 @@ mod tests {
         assert!(s.max_font);
         assert!(!s.emu_minimized);
         assert_eq!(s.camera_mode, 1); // host webcam by default
+    }
+
+    #[test]
+    fn partial_json_uses_core_defaults_and_opt_ins_off() {
+        // Older/partial file: core fields default instead of the
+        // whole parse failing, and clipboard/notifications stay
+        // off unless explicitly enabled.
+        let s: Settings = serde_json::from_str(r#"{"language":"de"}"#).unwrap();
+        assert_eq!(s.language, "de");
+        assert_eq!(s.resolution, 3);
+        assert_eq!(s.gpu, "host");
+        assert!(s.max_font);
+        assert_eq!(s.memory_mb, 4096);
+        assert_eq!(s.cores, 4);
+        assert_eq!(s.data_mb, 6144);
+        assert!(!s.clipboard_sync);
+        assert!(!s.notifications);
+        let s: Settings =
+            serde_json::from_str(r#"{"clipboard_sync":true,"notifications":true}"#).unwrap();
+        assert!(s.clipboard_sync && s.notifications);
+    }
+
+    #[test]
+    fn atomic_write_and_quarantine() {
+        let dir = std::env::temp_dir().join(format!("droidnest-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rust-settings.json");
+        atomic_write(&path, b"{not json").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+        atomic_write(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        quarantine_bad(&path);
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read(dir.join("rust-settings.json.bad")).unwrap(),
+            b"{}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -78,6 +78,139 @@ fn launched_camera() -> (String, String) {
 pub struct RunningEmulator {
     pub child: Child,
     pub gpu: String,
+    /// Verified emulator pid (spawned child, or adopted leftover).
+    pub pid: Option<u32>,
+    /// AVD this instance was verified to run.
+    pub avd: String,
+    /// Adopted leftover: `child` is a dummy handle, so stop must
+    /// go through identity re-verification + pid polling, never
+    /// blind kill_tree on the dummy.
+    pub adopted: bool,
+}
+
+/// Who is occupying our emulator port / adb serial?
+/// Ok(Some((pid, avd))) = verified ours (exact exe path + argv
+/// `-avd <name> -port 5554`, and when adb can see the device the
+/// emulator console `emu avd name` agrees). Ok(None) = free.
+/// Err = something is there but identity does NOT verify: abort
+/// the start, never adopt and never kill it — it may be the
+/// user's own Android Studio emulator on the same port.
+fn verified_occupant(
+    rt: &Runtime,
+    adb: &Adb,
+) -> Result<Option<(u32, String)>, String> {
+    let verified = procutil::verified_emulators(
+        &rt.emulator_exe,
+        &[AVD_NAME, crate::runtime::LEGACY_AVD_NAME],
+        EMULATOR_PORT,
+    );
+    let state = adb.device_state();
+    let emu_name = if state.is_empty() {
+        None
+    } else {
+        adb.emu_avd_name()
+    };
+    if verified.is_empty() {
+        let port_busy = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], EMULATOR_PORT)),
+            Duration::from_millis(300),
+        )
+        .is_ok();
+        if !state.is_empty() || port_busy {
+            return Err(format!(
+                "port {EMULATOR_PORT} is occupied by an emulator that is not verified as DroidNest (adb state: {}, emu avd name: {}); aborting without killing it — close it yourself if it is yours to close",
+                if state.is_empty() { "none" } else { &state },
+                emu_name.as_deref().unwrap_or("unknown")
+            ));
+        }
+        return Ok(None);
+    }
+    if let Some(name) = &emu_name {
+        // Console answer must agree with a verified argv identity.
+        if let Some((pid, avd)) = verified.iter().find(|(_, avd)| avd == name) {
+            return Ok(Some((*pid, avd.clone())));
+        }
+        return Err(format!(
+            "emulator on port {EMULATOR_PORT} reports AVD {name:?} but no verified DroidNest process matches; aborting without killing it"
+        ));
+    }
+    if !state.is_empty() {
+        // adb sees a device but the console won't confirm its
+        // AVD name: not verified enough to adopt or kill.
+        return Err(format!(
+            "emulator on port {EMULATOR_PORT} (adb state: {state}) did not confirm its AVD name; aborting without killing it"
+        ));
+    }
+    // Verified argv identity, adb not listing it yet (still
+    // booting): caller waits for boot, then re-checks emu name
+    // before adopting.
+    Ok(verified.into_iter().next())
+}
+
+/// Wait for an adopted-but-still-booting verified emulator.
+/// Aborts (without killing) if it dies, changes identity, or
+/// the user cancels.
+fn wait_adopt_boot(
+    rt: &Runtime,
+    adb: &Adb,
+    pid: u32,
+    avd: &str,
+    cancel: &AtomicBool,
+    log: &dyn Fn(String),
+) -> Result<(), String> {
+    let start = Instant::now();
+    let mut last_identity = Instant::now() - Duration::from_secs(60);
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(log_strings().start_cancelled);
+        }
+        if !procutil::pid_alive(pid) {
+            return Err("adopted emulator exited while booting".to_string());
+        }
+        if last_identity.elapsed() >= Duration::from_secs(15) {
+            last_identity = Instant::now();
+            match procutil::pid_verified_emulator(pid, &rt.emulator_exe, &[avd], EMULATOR_PORT) {
+                Some(_) => {}
+                None if procutil::pid_alive(pid) => {
+                    return Err(format!(
+                        "emulator pid {pid} no longer verifies as AVD {avd}; aborting without killing it"
+                    ));
+                }
+                None => return Err("adopted emulator exited while booting".to_string()),
+            }
+        }
+        if adb.device_state() == "device" && adb.boot_completed() {
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_secs(240) {
+            log("adopted emulator boot timeout".to_string());
+            return Err(log_strings().boot_timeout.replace("{state}", "adopted").replace("{path}", &emulator_log_path().display().to_string()));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// Stop a verified occupant: emu kill, grace-poll the pid, then
+/// kill_tree only if the pid still re-verifies as the same AVD.
+fn stop_verified(rt: &Runtime, adb: &Adb, pid: u32, avd: &str) {
+    if adb.emu_avd_name().as_deref() == Some(avd) {
+        adb.emu_kill();
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && procutil::pid_alive(pid) {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if procutil::pid_alive(pid)
+        && procutil::pid_verified_emulator(pid, &rt.emulator_exe, &[avd], EMULATOR_PORT).is_some()
+    {
+        procutil::kill_tree(pid);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && procutil::pid_alive(pid) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    procutil::sweep_own_processes(&rt.root, AVD_NAME, &rt.adb_exe);
+    adb.kill_server();
 }
 
 /// Emulator command-line args. Windowed on purpose: without per-app window
@@ -330,15 +463,25 @@ pub fn start(
         ));
     }
 
-    // Already running (e.g. left over from the Electron build)? Adopt it
-    // ONLY if it was launched with the camera we want now. Adopting a
-    // leftover emulator after a Lab camera switch silently kept the
-    // old camera (virtual scene green blocks) no matter what the
-    // settings said — that was Sayyid's bug. config.ini records the
-    // camera the running instance was prepared with; on mismatch,
-    // kill it and fall through to a fresh spawn (ensure_avd then
-    // invalidates the snapshot via the camera fingerprint).
-    if adb.device_state() == "device" && adb.boot_completed() {
+    // Already running (e.g. left over from the Electron build)?
+    // Adopt ONLY a verified occupant: exact exe + argv -avd/-port
+    // identity and a matching `emu avd name` console answer. An
+    // unverified occupant aborts the start untouched (it may be
+    // the user's own emulator). A verified one is adopted only
+    // if it was launched with the camera we want now; adopting a
+    // leftover after a Lab camera switch silently kept the old
+    // camera — that was Sayyid's bug. On camera/legacy mismatch
+    // the verified process is stopped and we respawn fresh.
+    if let Some((occ_pid, occ_avd)) = verified_occupant(rt, &adb)? {
+        if !(adb.device_state() == "device" && adb.boot_completed()) {
+            wait_adopt_boot(rt, &adb, occ_pid, &occ_avd, cancel, log)?;
+        }
+        // Console must confirm identity before adopt OR kill.
+        if adb.emu_avd_name().as_deref() != Some(occ_avd.as_str()) {
+            return Err(format!(
+                "emulator on port {EMULATOR_PORT} did not confirm AVD {occ_avd:?}; aborting without killing it"
+            ));
+        }
         let (want_back, want_front) = runtime::camera_modes(rt, s);
         let cfg = std::fs::read_to_string(rt.avd_dir().join("config.ini"))
             .unwrap_or_default();
@@ -351,23 +494,16 @@ pub fn start(
         };
         let (launched_back, launched_front) = launched_camera();
         // A leftover emulator from before the rename still runs
-        // the windroid AVD (window title says so). Never adopt
-        // it: kill, migrate userdata, respawn as droidnest.
-        let legacy_running = launched_avd() != AVD_NAME
-            || runtime::legacy_avd_pending(&rt.avd_home);
-        if legacy_running {
+        // the windroid AVD. Never adopt it: stop the verified
+        // process, migrate userdata, respawn as droidnest.
+        let _ = launched_avd();
+        if occ_avd != AVD_NAME {
             log(log_fill(
                 &crate::i18n::lab_log().log_lab_applied,
                 "what",
                 "AVD renamed windroid -> droidnest, restarting Android (data preserved)",
             ));
-            adb.emu_kill();
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while Instant::now() < deadline && adb.device_state() == "device" {
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            procutil::sweep_own_processes(&rt.root, AVD_NAME, &rt.adb_exe);
-            adb.kill_server();
+            stop_verified(rt, &adb, occ_pid, &occ_avd);
         } else if cfg_val("hw.camera.back") != want_back
             || cfg_val("hw.camera.front") != want_front
             || launched_back != want_back
@@ -381,26 +517,23 @@ pub fn start(
                     cfg_val("hw.camera.back")
                 ),
             ));
-            adb.emu_kill();
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while Instant::now() < deadline && adb.device_state() == "device" {
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            procutil::sweep_own_processes(&rt.root, AVD_NAME, &rt.adb_exe);
-            adb.kill_server();
+            stop_verified(rt, &adb, occ_pid, &occ_avd);
         } else {
-        log(log_strings().emulator_already);
-        if let Some(r) = adb.renderer_info() {
-            log(log_fill(&log_strings().actual_render, "render", &r));
-        }
-        // No child of ours to track; represent adoption with the
-        // adb server kill path on stop. A dummy instantly-exiting
-        // child is purely a handle.
-        let dummy = crate::platform::dummy_child().map_err(|e| e.to_string())?;
-        return Ok(RunningEmulator {
-            child: dummy,
-            gpu: s.gpu.clone(),
-        });
+            log(log_strings().emulator_already);
+            if let Some(r) = adb.renderer_info() {
+                log(log_fill(&log_strings().actual_render, "render", &r));
+            }
+            // No child of ours to track; stop() goes through the
+            // verified pid. A dummy instantly-exiting child is
+            // purely a handle.
+            let dummy = crate::platform::dummy_child().map_err(|e| e.to_string())?;
+            return Ok(RunningEmulator {
+                child: dummy,
+                gpu: s.gpu.clone(),
+                pid: Some(occ_pid),
+                avd: occ_avd,
+                adopted: true,
+            });
         }
     }
 
@@ -430,7 +563,7 @@ pub fn start(
             build_args(s, &gpu, wipe, prepared.has_snapshot, Some(rt)).join(" ")
         ));
         let mut child = spawn_emulator(rt, s, &gpu, wipe, prepared.has_snapshot)?;
-        match wait_boot(&adb, &mut child, Duration::from_secs(240), log, cancel) {
+        match wait_boot(rt, &adb, &mut child, Duration::from_secs(240), log, cancel) {
             Ok(()) => {
                 // -gpu host can silently fall back to SwiftShader/
                 // lavapipe (host Vulkan/GL probing failure, snapshot
@@ -468,7 +601,14 @@ pub fn start(
                     log(log_strings().software_warning);
                 }
                 log(log_fill(&log_strings().android_ready, "gpu", &gpu));
-                return Ok(RunningEmulator { child, gpu });
+                let pid = child.id();
+                return Ok(RunningEmulator {
+                    child,
+                    gpu,
+                    pid: Some(pid),
+                    avd: AVD_NAME.to_string(),
+                    adopted: false,
+                });
             }
             Err(e) => {
                 // Capture the auth state before killing anything:
@@ -515,6 +655,7 @@ pub fn start(
 }
 
 fn wait_boot(
+    rt: &Runtime,
     adb: &Adb,
     child: &mut Child,
     timeout: Duration,
@@ -524,6 +665,7 @@ fn wait_boot(
     let start = Instant::now();
     let mut last_state = String::new();
     let mut unauthorized_since: Option<Instant> = None;
+    let mut last_identity = Instant::now() - Duration::from_secs(60);
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(log_strings().start_cancelled);
@@ -542,8 +684,52 @@ fn wait_boot(
             log(log_fill(&log_strings().adb_state, "state", &state));
             last_state = state.clone();
         }
+        // Identity, not just "a device booted": the console must
+        // report our AVD, and our child must still be alive (the
+        // try_wait above) with no argv-identity conflict. A
+        // foreign emulator that grabbed the port while our child
+        // died must never be presented as DroidNest ready.
+        if last_identity.elapsed() >= Duration::from_secs(10) {
+            last_identity = Instant::now();
+            if let Some(proc) = procutil::list_processes()
+                .iter()
+                .find(|p| p.pid == child.id())
+            {
+                let name = proc.name.rsplit(['/', '\\']).next().unwrap_or("");
+                if name.starts_with("emulator")
+                    && procutil::emulator_identity(
+                        proc,
+                        &rt.emulator_exe,
+                        &[AVD_NAME],
+                        EMULATOR_PORT,
+                    )
+                    .is_none()
+                {
+                    return Err(format!(
+                        "spawned emulator pid {} failed identity verification (exe/argv mismatch)",
+                        child.id()
+                    ));
+                }
+            }
+        }
         if state == "device" && adb.boot_completed() {
-            return Ok(());
+            match adb.emu_avd_name().as_deref() {
+                Some(AVD_NAME) => {
+                    // Final liveness check before declaring ready.
+                    if let Ok(Some(status)) = child.try_wait() {
+                        return Err(format!(
+                            "emulator exited ({status}) as boot completed"
+                        ));
+                    }
+                    return Ok(());
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "port {EMULATOR_PORT} answered as AVD {other:?}, not {AVD_NAME:?}; refusing to adopt it"
+                    ));
+                }
+                None => {} // console lagging; keep waiting
+            }
         }
         // Persistent unauthorized = the guest is waiting on a
         // manual "Allow USB debugging" tap that must never be
@@ -578,16 +764,59 @@ fn wait_boot(
     }
 }
 
-/// Graceful stop: adb emu kill (saves snapshot), wait, then force-kill tree.
+/// Graceful stop: only ever emu-kill / kill a verified emulator.
+/// Spawned child: direct child of ours, but emu kill still needs
+/// the console to confirm our AVD (a foreign emulator may have
+/// taken the serial after our child died). Adopted: re-verify
+/// pid identity, grace-poll the pid, kill_tree only if it still
+/// re-verifies. Unverified occupant: left completely alone
+/// (the exact-token sweep still only touches verified own
+/// qemu / adb fork-server-on-5044 processes).
 pub fn stop(rt: &Runtime, running: &mut RunningEmulator) {
     let adb = Adb::new(rt);
-    adb.emu_kill();
-    if !procutil::wait_child(&mut running.child, Duration::from_secs(12)) {
-        procutil::kill_tree(running.child.id());
-        let _ = procutil::wait_child(&mut running.child, Duration::from_secs(5));
+    let avd = running.avd.clone();
+    let emu_name = adb.emu_avd_name();
+    let emu_confirms = emu_name.as_deref() == Some(avd.as_str());
+    let child_alive = matches!(running.child.try_wait(), Ok(None));
+    let verified_pid = running.pid.filter(|pid| {
+        procutil::pid_verified_emulator(*pid, &rt.emulator_exe, &[&avd], EMULATOR_PORT)
+            .is_some()
+    });
+    let may_emu_kill = emu_confirms
+        && (verified_pid.is_some()
+            || (!running.adopted && child_alive)
+            || running.pid.map(procutil::pid_alive).unwrap_or(false));
+    if may_emu_kill {
+        adb.emu_kill();
     }
-    // Sweep anything of ours still standing (qemu child, adb server).
+    if !running.adopted {
+        // Our own spawned child: grace, then kill its tree.
+        if !procutil::wait_child(&mut running.child, Duration::from_secs(12)) {
+            procutil::kill_tree(running.child.id());
+            let _ = procutil::wait_child(&mut running.child, Duration::from_secs(5));
+        }
+    } else if let Some(pid) = verified_pid {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline && procutil::pid_alive(pid) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if procutil::pid_alive(pid)
+            && procutil::pid_verified_emulator(pid, &rt.emulator_exe, &[&avd], EMULATOR_PORT)
+                .is_some()
+        {
+            procutil::kill_tree(pid);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && procutil::pid_alive(pid) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    // Sweep anything verified-ours still standing (qemu child,
+    // adb fork-server on 5044). Exact-token matching only.
     procutil::sweep_own_processes(&rt.root, AVD_NAME, &rt.adb_exe);
+    if may_emu_kill || !running.adopted {
+        adb.kill_server();
+    }
 }
 
 #[cfg(test)]

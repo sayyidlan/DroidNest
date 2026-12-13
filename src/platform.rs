@@ -156,13 +156,55 @@ pub fn open_folder(dir: &std::path::Path) {
         .spawn();
 }
 
+/// A URL safe to hand to the OS opener: https only, plain DNS
+/// host, no userinfo/port tricks, and no quote, control,
+/// whitespace, backslash or shell metacharacters. `%` is only
+/// allowed as a well-formed %XX escape (the prefilled GitHub
+/// issue URL is percent-encoded) — a bare `%VAR%` is rejected.
+pub fn valid_open_url(url: &str) -> bool {
+    crate::download::validate_https_url(url, None).is_ok()
+}
+
 /// Open a URL in the default browser (no console window).
+/// https URLs only; anything else is silently dropped rather
+/// than handed to a shell. On Windows this uses ShellExecuteW
+/// directly — never `cmd /C start`, whose argument parsing
+/// would let `&`, `%VAR%` or a quote in a server-supplied URL
+/// break out into command execution.
 pub fn open_url(url: &str) {
+    if !valid_open_url(url) {
+        crate::applog::append("open_url: refused non-https or unsafe URL");
+        return;
+    }
     #[cfg(windows)]
     {
-        let _ = crate::procutil::hidden_command(std::path::Path::new("cmd"))
-            .args(["/C", "start", "", url])
-            .spawn();
+        // ShellExecuteW(hwnd, "open", url, NULL, NULL, SW_SHOWNORMAL)
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> isize;
+        }
+        let wide = |s: &str| -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        };
+        let operation = wide("open");
+        let file = wide(url);
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            );
+        }
     }
     #[cfg(target_os = "macos")]
     let _ = crate::procutil::hidden_command(std::path::Path::new("open"))
@@ -315,6 +357,23 @@ mod tests {
         assert!(base.join("DroidNest").join("keep.txt").is_file());
         assert!(!base.join("windroid").exists());
         let _ = std::fs::remove_dir_all(&base);
+        // open_url validation: https only, no shell bait.
+        assert!(valid_open_url("https://github.com/sayyidlan/DroidNest/releases"));
+        assert!(valid_open_url(
+            "https://github.com/sayyidlan/DroidNest/issues/new?title=a%20b&body=c%0Ad"
+        ));
+        for bad in [
+            "http://github.com/",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://github.com/%PATH%",
+            "https://github.com/\" & calc & \"",
+            "https://github.com/a b",
+            "https://user@github.com/",
+            "https://github.com:8443/",
+        ] {
+            assert!(!valid_open_url(bad), "{bad}");
+        }
         let clock = local_clock();
         assert_eq!(clock.len(), 8, "{clock}");
         assert!(local_hour() < 24);

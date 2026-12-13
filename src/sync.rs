@@ -16,6 +16,12 @@ use std::time::Duration;
 
 // ---------- host clipboard (no extra crates) ----------
 
+/// Clipboard text cap, both directions. Anything larger is
+/// refused (not truncated): it would blow up the adb shell
+/// command line / host helper and a truncated copy would then
+/// sync back over the original.
+pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+
 fn run_text(program: &Path, args: &[&str], stdin: Option<&str>) -> Option<String> {
     let mut cmd = procutil::hidden_command(program);
     cmd.args(args)
@@ -41,6 +47,11 @@ fn run_text(program: &Path, args: &[&str], stdin: Option<&str>) -> Option<String
 }
 
 pub fn host_clipboard_get() -> Option<String> {
+    let got = host_clipboard_get_inner();
+    got.filter(|s| s.len() <= MAX_CLIPBOARD_BYTES)
+}
+
+fn host_clipboard_get_inner() -> Option<String> {
     #[cfg(windows)]
     {
         run_text(
@@ -66,6 +77,9 @@ pub fn host_clipboard_get() -> Option<String> {
 }
 
 pub fn host_clipboard_set(text: &str) -> bool {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return false;
+    }
     #[cfg(windows)]
     {
         // Via stdin to avoid quoting/escaping user text.
@@ -117,6 +131,9 @@ pub fn android_clipboard_get(rt: &Runtime) -> Option<String> {
 }
 
 pub fn parse_clipboard_get(out: &str) -> Option<String> {
+    if out.len() > MAX_CLIPBOARD_BYTES + 64 {
+        return None;
+    }
     let t = out.trim();
     if t.is_empty()
         || t.contains("Unknown command")
@@ -131,7 +148,7 @@ pub fn parse_clipboard_get(out: &str) -> Option<String> {
         .strip_prefix("Clipboard:")
         .map(|s| s.trim())
         .unwrap_or(t);
-    if body.is_empty() || body == "null" {
+    if body.is_empty() || body == "null" || body.len() > MAX_CLIPBOARD_BYTES {
         None
     } else {
         Some(body.to_string())
@@ -139,6 +156,9 @@ pub fn parse_clipboard_get(out: &str) -> Option<String> {
 }
 
 pub fn android_clipboard_set(rt: &Runtime, text: &str) -> bool {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return false;
+    }
     let adb = Adb::new(rt);
     // Single shell string so quoting survives adb.
     let cmd = format!("cmd clipboard set -t text/plain -- {}", shell_quote(text));
@@ -308,20 +328,43 @@ pub fn android_proxy_host(host: &str) -> String {
     }
 }
 
+/// Proxy host must be a plain hostname / IPv4 literal (empty =
+/// host loopback). adb joins shell args unquoted on the guest,
+/// so anything with shell metacharacters, spaces, slashes or a
+/// colon could inject a guest shell command; reject it here
+/// and shell-quote the value as well (defence in depth).
+pub fn valid_proxy_host(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() {
+        return true;
+    }
+    h.len() <= 253
+        && !h.starts_with(['.', '-'])
+        && !h.ends_with(['.', '-'])
+        && !h.contains("..")
+        && h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
 pub fn apply_proxy(rt: &Runtime, host: &str, port: u16) -> Result<String, String> {
     if port == 0 {
         return Err("port 0".into());
     }
+    if !valid_proxy_host(host) {
+        return Err(format!("invalid proxy host: {host}"));
+    }
     let addr = format!("{}:{}", android_proxy_host(host), port);
     let adb = Adb::new(rt);
-    adb.shell(
-        &["settings", "put", "global", "http_proxy", &addr],
-        Duration::from_secs(10),
-    )?;
-    let _ = adb.shell(
-        &["settings", "put", "global", "https_proxy", &addr],
-        Duration::from_secs(10),
+    let cmd = format!(
+        "settings put global http_proxy {}",
+        shell_quote(&addr)
     );
+    adb.shell(&[&cmd], Duration::from_secs(10))?;
+    let cmd = format!(
+        "settings put global https_proxy {}",
+        shell_quote(&addr)
+    );
+    let _ = adb.shell(&[&cmd], Duration::from_secs(10));
     Ok(addr)
 }
 
@@ -329,15 +372,15 @@ pub fn clear_proxy(rt: &Runtime) -> Result<(), String> {
     let adb = Adb::new(rt);
     // :0 is the documented "no proxy" value; delete as well.
     let _ = adb.shell(
-        &["settings", "put", "global", "http_proxy", ":0"],
+        &[&format!("settings put global http_proxy {}", shell_quote(":0"))],
         Duration::from_secs(10),
     );
     adb.shell(
-        &["settings", "delete", "global", "http_proxy"],
+        &["settings delete global http_proxy"],
         Duration::from_secs(10),
     )?;
     let _ = adb.shell(
-        &["settings", "delete", "global", "https_proxy"],
+        &["settings delete global https_proxy"],
         Duration::from_secs(10),
     );
     Ok(())
@@ -500,86 +543,344 @@ pub fn record_stop_pull(rt: &Runtime) -> Result<PathBuf, String> {
 
 // ---------- backup / restore ----------
 
+/// Import caps: a backup is guest/user-supplied input, so entry
+/// count and uncompressed sizes are bounded before anything is
+/// extracted (zip-bomb / disk-fill guard). userdata cap leaves
+/// headroom over the 64 GiB max data partition setting.
+const MAX_BACKUP_ENTRIES: usize = 32;
+const MAX_BACKUP_MANIFEST: u64 = 64 * 1024;
+const MAX_BACKUP_SMALL_FILE: u64 = 1024 * 1024; // config.ini / rust-settings.json
+const MAX_BACKUP_USERDATA: u64 = 128 * 1024 * 1024 * 1024;
+const MAX_BACKUP_TOTAL: u64 =
+    MAX_BACKUP_USERDATA + MAX_BACKUP_MANIFEST + 2 * MAX_BACKUP_SMALL_FILE;
+
+/// Canonical form for comparison even when the path does not
+/// exist yet (canonical parent + file name), so `dest` pointing
+/// at a source through a symlinked dir is still recognised.
+fn resolved_path(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    match (p.parent(), p.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            match std::fs::canonicalize(parent) {
+                Ok(c) => c.join(name),
+                Err(_) => p.to_path_buf(),
+            }
+        }
+        _ => p.to_path_buf(),
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let (a, b) = (resolved_path(a), resolved_path(b));
+    if a == b {
+        return true;
+    }
+    // Case-insensitive filesystems alias differently-cased paths.
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// Hidden temp path next to `dest` (same directory, so the final
+/// rename stays on one filesystem and is atomic).
+fn temp_path_for(dest: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "backup".to_string());
+    let temp_name = format!(".{name}.part-{}-{nanos}-{n}", std::process::id());
+    match dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.join(temp_name),
+        None => PathBuf::from(temp_name),
+    }
+}
+
 pub fn backup_export(rt: &Runtime, dest: &Path) -> Result<PathBuf, String> {
     let avd = rt.avd_dir();
     let userdata = avd.join("userdata-qemu.img");
     if !userdata.is_file() {
         return Err("userdata-qemu.img not found (boot Android once first)".into());
     }
-    let file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
-    let mut zip = zip::ZipWriter::new(file);
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .large_file(true);
-    let manifest = serde_json::json!({
-        "app": "DroidNest",
-        "kind": "backup",
-        "version": env!("CARGO_PKG_VERSION"),
-        "avd": crate::runtime::AVD_NAME,
-    })
-    .to_string();
-    zip.start_file("manifest.json", opts).map_err(|e| e.to_string())?;
-    zip.write_all(manifest.as_bytes()).map_err(|e| e.to_string())?;
-    for (name, path) in [
+    let sources: [(&str, PathBuf); 3] = [
         ("rust-settings.json", crate::settings::data_dir().join("rust-settings.json")),
         ("config.ini", avd.join("config.ini")),
         ("userdata-qemu.img", userdata),
-    ] {
-        if path.is_file() {
-            zip.start_file(name, opts).map_err(|e| e.to_string())?;
-            let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-            std::io::copy(&mut f, &mut zip).map_err(|e| e.to_string())?;
+    ];
+    // Never let the destination be one of the files being read:
+    // creating/truncating it would destroy the source (and the
+    // Android data) before it is copied.
+    for (_, src) in &sources {
+        if same_path(dest, src) {
+            return Err(format!(
+                "backup destination is a source file: {}",
+                src.display()
+            ));
         }
     }
-    zip.finish().map_err(|e| e.to_string())?;
+    // Write the zip to a temp file in the destination directory
+    // and rename over dest only when complete, so a failed or
+    // interrupted export never truncates an existing backup.
+    let temp = temp_path_for(dest);
+    let result = (|| -> Result<(), String> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| e.to_string())?;
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .large_file(true);
+        let manifest = serde_json::json!({
+            "app": "DroidNest",
+            "kind": "backup",
+            "version": env!("CARGO_PKG_VERSION"),
+            "avd": crate::runtime::AVD_NAME,
+        })
+        .to_string();
+        zip.start_file("manifest.json", opts).map_err(|e| e.to_string())?;
+        zip.write_all(manifest.as_bytes()).map_err(|e| e.to_string())?;
+        for (name, path) in &sources {
+            if path.is_file() {
+                zip.start_file(name, opts).map_err(|e| e.to_string())?;
+                let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                std::io::copy(&mut f, &mut zip).map_err(|e| e.to_string())?;
+            }
+        }
+        let file = zip.finish().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        std::fs::rename(&temp, dest).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result?;
     Ok(dest.to_path_buf())
 }
 
 pub fn backup_import(rt: &Runtime, src: &Path) -> Result<(), String> {
+    let avd = rt.avd_dir();
+    let current = avd.join("userdata-qemu.img");
+    // (entry name, destination, size cap) — extraction targets
+    // are fixed paths, never derived from entry names.
+    let targets: [(&str, PathBuf, u64); 3] = [
+        ("config.ini", avd.join("config.ini"), MAX_BACKUP_SMALL_FILE),
+        (
+            "rust-settings.json",
+            crate::settings::data_dir().join("rust-settings.json"),
+            MAX_BACKUP_SMALL_FILE,
+        ),
+        ("userdata-qemu.img", current.clone(), MAX_BACKUP_USERDATA),
+    ];
+    for (_, dest, _) in &targets {
+        if same_path(src, dest) {
+            return Err(format!(
+                "backup source is a restore destination: {}",
+                dest.display()
+            ));
+        }
+        if dest.is_dir() {
+            return Err(format!("restore destination is a directory: {}", dest.display()));
+        }
+    }
     let file = std::fs::File::open(src).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    // Validate manifest + userdata present before touching anything.
+    if zip.len() > MAX_BACKUP_ENTRIES {
+        return Err("backup has too many entries".into());
+    }
+    // Caps + duplicate names, from declared uncompressed sizes,
+    // before extracting anything.
+    let mut seen = std::collections::HashSet::new();
+    let mut total: u64 = 0;
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+        if !seen.insert(name.clone()) {
+            return Err(format!("backup has duplicate entry: {name}"));
+        }
+        let cap = match name.as_str() {
+            "manifest.json" => MAX_BACKUP_MANIFEST,
+            "config.ini" | "rust-settings.json" => MAX_BACKUP_SMALL_FILE,
+            "userdata-qemu.img" => MAX_BACKUP_USERDATA,
+            _ => MAX_BACKUP_SMALL_FILE,
+        };
+        if entry.size() > cap {
+            return Err(format!("backup entry too large: {name}"));
+        }
+        total = total
+            .checked_add(entry.size())
+            .filter(|t| *t <= MAX_BACKUP_TOTAL)
+            .ok_or("backup is too large")?;
+    }
+    // Parse the manifest properly; a substring check would accept
+    // any file that merely mentions DroidNest.
     {
         let mut m = zip
             .by_name("manifest.json")
             .map_err(|_| "not a DroidNest backup (no manifest.json)".to_string())?;
         let mut text = String::new();
-        m.read_to_string(&mut text).map_err(|e| e.to_string())?;
-        if !text.contains("\"DroidNest\"") {
+        m.by_ref()
+            .take(MAX_BACKUP_MANIFEST + 1)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        if text.len() as u64 > MAX_BACKUP_MANIFEST {
+            return Err("backup manifest too large".into());
+        }
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| "not a DroidNest backup (bad manifest.json)".to_string())?;
+        let field = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        if field("app") != "DroidNest" || field("kind") != "backup" || field("version").is_empty() {
             return Err("not a DroidNest backup".into());
         }
     }
-    if zip.by_name("userdata-qemu.img").is_err() {
-        return Err("backup has no userdata-qemu.img".into());
+    let userdata_size = zip
+        .by_name("userdata-qemu.img")
+        .map(|e| e.size())
+        .map_err(|_| "backup has no userdata-qemu.img".to_string())?;
+    if userdata_size < 2048 {
+        return Err("backup userdata-qemu.img is too small to be ext4".into());
     }
-    let avd = rt.avd_dir();
+
+    // Extract everything to temp files next to their destinations
+    // and validate there. Nothing live is touched until all
+    // entries are extracted and checked, so a corrupt backup
+    // leaves the current Android data (and snapshots) intact.
     std::fs::create_dir_all(&avd).map_err(|e| e.to_string())?;
-    // Keep the current userdata as .bak so restore is undoable.
-    let current = avd.join("userdata-qemu.img");
-    if current.is_file() {
-        let bak = avd.join("userdata-qemu.img.bak");
-        let _ = std::fs::remove_file(&bak);
-        std::fs::rename(&current, &bak).map_err(|e| e.to_string())?;
-    }
-    // Snapshots no longer match restored userdata.
-    let _ = std::fs::remove_dir_all(avd.join("snapshots"));
-    let _ = std::fs::remove_file(avd.join("rust-snapshot.key"));
-    for (name, dest) in [
-        ("userdata-qemu.img", current),
-        ("config.ini", avd.join("config.ini")),
-        (
-            "rust-settings.json",
-            crate::settings::data_dir().join("rust-settings.json"),
-        ),
-    ] {
-        if let Ok(mut entry) = zip.by_name(name) {
+    let mut temps: Vec<(PathBuf, PathBuf)> = Vec::new(); // (temp, dest)
+    let extract = |zip: &mut zip::ZipArchive<std::fs::File>,
+                   temps: &mut Vec<(PathBuf, PathBuf)>|
+     -> Result<(), String> {
+        for (name, dest, cap) in &targets {
+            let Ok(mut entry) = zip.by_name(name) else {
+                continue;
+            };
+            let declared = entry.size();
             if let Some(parent) = dest.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            let temp = temp_path_for(dest);
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .map_err(|e| e.to_string())?;
+            temps.push((temp.clone(), dest.clone()));
+            let copied = std::io::copy(&mut entry.by_ref().take(cap + 1), &mut out)
+                .map_err(|e| e.to_string())?;
+            out.sync_all().map_err(|e| e.to_string())?;
+            drop(out);
+            if copied > *cap || copied != declared {
+                return Err(format!("backup entry size mismatch: {name}"));
+            }
+        }
+        Ok(())
+    };
+    let validated = (|| -> Result<(), String> {
+        extract(&mut zip, &mut temps)?;
+        // userdata must be a real ext4 image, not just any blob
+        // with the right name — restoring garbage would brick
+        // the guest's /data.
+        let (_, userdata_temp) = temps
+            .iter()
+            .find(|(_, dest)| dest == &current)
+            .map(|(temp, dest)| (dest, temp))
+            .ok_or("backup has no userdata-qemu.img")?;
+        if !crate::userdata::has_ext4_superblock(userdata_temp)
+            || crate::userdata::fs_bytes(userdata_temp) == 0
+        {
+            return Err("backup userdata-qemu.img is not a valid ext4 image".into());
+        }
+        // Settings must at least be a JSON object and config
+        // plain text, so a bad backup can't plant a broken config.
+        for (temp, dest) in &temps {
+            let name = dest.file_name().unwrap_or_default().to_string_lossy();
+            if name == "rust-settings.json" {
+                let text = std::fs::read_to_string(temp).map_err(|e| e.to_string())?;
+                let v: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|_| "backup rust-settings.json is not valid JSON".to_string())?;
+                if !v.is_object() {
+                    return Err("backup rust-settings.json is not a JSON object".into());
+                }
+            } else if name == "config.ini" {
+                let bytes = std::fs::read(temp).map_err(|e| e.to_string())?;
+                if bytes.contains(&0) {
+                    return Err("backup config.ini is not plain text".into());
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = validated {
+        for (temp, _) in &temps {
+            let _ = std::fs::remove_file(temp);
+        }
+        return Err(e);
+    }
+
+    // Install small files first, userdata last. The current
+    // userdata is kept as a timestamped .bak (never overwriting
+    // an earlier backup) so restore stays undoable.
+    let mut userdata_temp: Option<PathBuf> = None;
+    for (temp, dest) in &temps {
+        if dest == &current {
+            userdata_temp = Some(temp.clone());
+            continue;
+        }
+        if let Err(e) = std::fs::rename(temp, dest) {
+            for (temp, _) in &temps {
+                let _ = std::fs::remove_file(temp);
+            }
+            return Err(e.to_string());
         }
     }
+    let userdata_temp = userdata_temp.ok_or("backup has no userdata-qemu.img")?;
+    let mut bak: Option<PathBuf> = None;
+    if std::fs::symlink_metadata(&current).is_ok() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut candidate = avd.join(format!("userdata-qemu.img.bak-{stamp}"));
+        let mut n = 2;
+        while candidate.exists() {
+            candidate = avd.join(format!("userdata-qemu.img.bak-{stamp}-{n}"));
+            n += 1;
+        }
+        if let Err(e) = std::fs::rename(&current, &candidate) {
+            let _ = std::fs::remove_file(&userdata_temp);
+            return Err(e.to_string());
+        }
+        bak = Some(candidate);
+    }
+    if let Err(e) = std::fs::rename(&userdata_temp, &current) {
+        // Roll the previous userdata back into place.
+        if let Some(bak) = &bak {
+            let _ = std::fs::rename(bak, &current);
+        }
+        let _ = std::fs::remove_file(&userdata_temp);
+        return Err(e.to_string());
+    }
+    // Snapshots no longer match the restored userdata. Removed
+    // last, only after the restore fully succeeded — a failed
+    // import must not destroy the snapshots of the still-live
+    // userdata.
+    let _ = std::fs::remove_dir_all(avd.join("snapshots"));
+    let _ = std::fs::remove_file(avd.join("rust-snapshot.key"));
     Ok(())
 }
 
@@ -593,6 +894,9 @@ mod tests {
         assert_eq!(parse_clipboard_get("Unknown command: get"), None);
         assert_eq!(parse_clipboard_get(""), None);
         assert_eq!(parse_clipboard_get("null"), None);
+        let huge = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
+        assert_eq!(parse_clipboard_get(&huge), None);
+        assert!(!host_clipboard_set(&huge));
     }
 
     #[test]
@@ -611,6 +915,14 @@ mod tests {
         assert_eq!(android_proxy_host("127.0.0.1"), "10.0.2.2");
         assert_eq!(android_proxy_host("localhost"), "10.0.2.2");
         assert_eq!(android_proxy_host("192.168.1.5"), "192.168.1.5");
+        assert!(valid_proxy_host("127.0.0.1"));
+        assert!(valid_proxy_host("proxy.local"));
+        assert!(valid_proxy_host(""));
+        assert!(!valid_proxy_host("127.0.0.1; rm -rf /sdcard"));
+        assert!(!valid_proxy_host("a b"));
+        assert!(!valid_proxy_host("$(reboot)"));
+        assert!(!valid_proxy_host("host:7890"));
+        assert!(!valid_proxy_host("-oProxyCommand=x"));
     }
 
     #[test]
@@ -623,10 +935,12 @@ mod tests {
     #[test]
     fn backup_roundtrip() {
         let dir = std::env::temp_dir().join(format!("droidnest-backup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let avd_home = dir.join("avd");
         let avd = avd_home.join("droidnest.avd");
         std::fs::create_dir_all(&avd).unwrap();
-        std::fs::write(avd.join("userdata-qemu.img"), b"fake-userdata").unwrap();
+        let seed = crate::userdata::build_empty_ext4(8, false);
+        std::fs::write(avd.join("userdata-qemu.img"), &seed).unwrap();
         std::fs::write(avd.join("config.ini"), b"hw.ramSize=4096\n").unwrap();
         let rt = Runtime {
             root: dir.clone(),
@@ -642,18 +956,35 @@ mod tests {
             },
             avd_home,
         };
+        // Export must refuse to overwrite a source file.
+        assert!(backup_export(&rt, &avd.join("userdata-qemu.img")).is_err());
+        assert_eq!(std::fs::read(avd.join("userdata-qemu.img")).unwrap(), seed);
         let zip_path = dir.join("backup.zip");
         backup_export(&rt, &zip_path).unwrap();
         std::fs::write(avd.join("userdata-qemu.img"), b"changed").unwrap();
+        std::fs::create_dir_all(avd.join("snapshots")).unwrap();
         backup_import(&rt, &zip_path).unwrap();
-        assert_eq!(
-            std::fs::read(avd.join("userdata-qemu.img")).unwrap(),
-            b"fake-userdata"
-        );
-        assert_eq!(
-            std::fs::read(avd.join("userdata-qemu.img.bak")).unwrap(),
-            b"changed"
-        );
+        assert_eq!(std::fs::read(avd.join("userdata-qemu.img")).unwrap(), seed);
+        // Previous userdata kept as a timestamped .bak, snapshots
+        // removed only after the successful restore.
+        let baks: Vec<_> = std::fs::read_dir(&avd)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("userdata-qemu.img.bak-"))
+            .collect();
+        assert_eq!(baks.len(), 1);
+        assert_eq!(std::fs::read(baks[0].path()).unwrap(), b"changed");
+        assert!(!avd.join("snapshots").exists());
+        // A backup whose userdata is not ext4 is rejected and the
+        // live userdata + snapshots stay untouched.
+        std::fs::write(avd.join("userdata-qemu.img"), vec![7u8; 8192]).unwrap();
+        let bad_zip = dir.join("bad.zip");
+        backup_export(&rt, &bad_zip).unwrap();
+        std::fs::write(avd.join("userdata-qemu.img"), &seed).unwrap();
+        std::fs::create_dir_all(avd.join("snapshots")).unwrap();
+        assert!(backup_import(&rt, &bad_zip).is_err());
+        assert_eq!(std::fs::read(avd.join("userdata-qemu.img")).unwrap(), seed);
+        assert!(avd.join("snapshots").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -88,21 +88,37 @@ pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| e.to_string())?;
+    if resp.status().as_u16() != 200 {
+        return Err(format!("update check HTTP {}", resp.status().as_u16()));
+    }
+    // API body cap: a release payload is tens of KB.
     let text = resp
         .body_mut()
+        .with_config()
+        .limit(4 * 1024 * 1024)
         .read_to_string()
         .map_err(|e| e.to_string())?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let tag = v
         .get("tag_name")
         .and_then(|t| t.as_str())
+        .filter(|t| {
+            t.len() <= 64
+                && t.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'v' | b'V'))
+        })
         .ok_or_else(|| "no tag_name in release".to_string())?;
     if !is_newer(tag, CURRENT_VERSION) {
         return Ok(None);
     }
+    // Server-supplied URLs are opened in the browser: https on
+    // github.com only, else fall back to the known releases page.
     let release_url = v
         .get("html_url")
         .and_then(|t| t.as_str())
+        .filter(|u| {
+            crate::download::validate_https_url(u, Some(&["github.com"])).is_ok()
+        })
         .unwrap_or("https://github.com/sayyidlan/DroidNest/releases")
         .to_string();
     let assets: Vec<(String, String)> = v
@@ -120,7 +136,16 @@ pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
         })
         .unwrap_or_default();
     let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
-    let picked = pick_asset(&assets, crate::platform::os_key(), arch);
+    // Only offer a direct download whose URL is https on
+    // github.com and whose filename is a plain file name;
+    // otherwise the release page is offered instead.
+    let picked = pick_asset(&assets, crate::platform::os_key(), arch).filter(|(name, url)| {
+        crate::download::validate_https_url(url, Some(&["github.com"])).is_ok()
+            && !name.is_empty()
+            && name.len() <= 255
+            && !name.contains(['/', '\\', ':'])
+            && !name.ends_with(['.', ' '])
+    });
     Ok(Some(UpdateInfo {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
         release_url,
@@ -224,7 +249,20 @@ pub fn collect_logs(max_lines: usize, max_bytes: usize) -> Vec<(String, String)>
     let data = crate::settings::data_dir();
     let mut out = Vec::new();
     for name in ["crash.log", "droidnest.log", "emulator.log", "droidnest.log.1"] {
-        if let Ok(text) = std::fs::read_to_string(data.join(name)) {
+        // Bounded tail read: never load a whole (possibly huge)
+        // log file just to keep its last lines.
+        let text = (|| -> Option<String> {
+            use std::io::{Read, Seek, SeekFrom};
+            let path = data.join(name);
+            let len = std::fs::metadata(&path).ok()?.len();
+            let want = (max_bytes as u64).clamp(1, 1024 * 1024).min(len);
+            let mut f = std::fs::File::open(&path).ok()?;
+            f.seek(SeekFrom::Start(len - want)).ok()?;
+            let mut buf = Vec::with_capacity(want as usize);
+            f.take(want).read_to_end(&mut buf).ok()?;
+            Some(String::from_utf8_lossy(&buf).into_owned())
+        })();
+        if let Some(text) = text {
             if !text.trim().is_empty() {
                 out.push((name.to_string(), sanitize(&tail(&text, max_lines, max_bytes))));
             }

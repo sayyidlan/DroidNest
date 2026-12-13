@@ -1,7 +1,7 @@
 # DroidNest macOS build — honest status
 
 Date of this note: 2026-12-12. Project: Rust/egui app, binary `DroidNest`,
-version 1.0.0 (from `Cargo.toml`).
+version 1.1.0 (from `Cargo.toml`).
 
 **Short version:** there is no macOS binary yet, and one cannot be produced
 in the Linux VM this project is developed in. The scripts in `scripts/`

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Package DroidNest as an AppImage (x86_64).
-# Output: dist/DroidNest-1.0.0-x86_64.AppImage
+# Output: dist/DroidNest-1.1.0-x86_64.AppImage
 # Uses the release binary if present, else builds it.
 # Bundles libssl/libcrypto (the only non-core libs the binary links).
 # GL/EGL/X11/Wayland/xkbcommon are dlopen'ed and driver-coupled, so
@@ -13,7 +13,7 @@ set -euo pipefail
 umask 022
 cd "$(dirname "$0")/.."
 
-VERSION=1.0.0
+VERSION=1.1.0
 BIN=target/x86_64-unknown-linux-gnu/release/DroidNest
 if [ ! -x "$BIN" ]; then
   cargo build --release --target x86_64-unknown-linux-gnu

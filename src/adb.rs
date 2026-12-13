@@ -194,7 +194,7 @@ impl Adb {
     }
 
     /// Launchable apps with real labels, sorted by label. Labels
-    /// are cached in %APPDATA%\windroid\app-labels-v2.json so repeat
+    /// are cached in %APPDATA%\DroidNest\app-labels-v2.json so repeat
     /// refreshes stay fast and names survive a flaky dumpsys.
     pub fn list_apps(&self) -> Result<(Vec<AppInfo>, Option<AppInfo>), String> {
         let packages = self.list_launchable_packages()?;
@@ -463,7 +463,7 @@ impl Adb {
     }
 
     /// Extract the real launcher icon for a package into the icon
-    /// cache (%APPDATA%\windroid\icon-cache\<pkg>.png), normalized
+    /// cache (%APPDATA%\DroidNest\icon-cache\<pkg>.png), normalized
     /// to 96x96 PNG.
     ///
     /// 0.7.4 used device-side `unzip -l | grep ic_launcher`, which
@@ -652,9 +652,35 @@ impl Adb {
         }
     }
 
-    /// Graceful emulator shutdown (saves snapshot).
-    pub fn emu_kill(&self) {
-        let _ = self.run(&["-s", &self.serial, "emu", "kill"], Duration::from_secs(10));
+    /// AVD name reported by the emulator console on our serial
+    /// (`adb emu avd name`), e.g. "droidnest". Identity check:
+    /// callers must not adopt/kill an occupant whose console
+    /// answer doesn't exactly match the expected AVD.
+    pub fn emu_avd_name(&self) -> Option<String> {
+        let text = self
+            .run(&["-s", &self.serial, "emu", "avd", "name"], Duration::from_secs(10))
+            .ok()?;
+        parse_emu_avd_name(&text)
+    }
+
+    /// Notification dump with success/failure distinguished, so
+    /// the polling loop only takes its baseline (and prunes its
+    /// seen-set) after a fetch that actually succeeded — an
+    /// empty Vec from a failed adb call must not count.
+    pub fn notifications_dump(&self) -> Result<String, String> {
+        self.shell(
+            &["dumpsys", "notification", "--noredact"],
+            Duration::from_secs(15),
+        )
+    }
+
+    /// Graceful emulator shutdown (saves snapshot). Only call
+    /// after identity verification — this kills whatever emulator
+    /// answers on our serial. Returns true on console OK.
+    pub fn emu_kill(&self) -> bool {
+        self.run(&["-s", &self.serial, "emu", "kill"], Duration::from_secs(10))
+            .map(|t| t.contains("OK"))
+            .unwrap_or(false)
     }
 
     pub fn kill_server(&self) {
@@ -704,7 +730,7 @@ pub fn download_lawnchair(
 }
 
 
-/// On-disk app-list cache (`%APPDATA%\windroid\app-list-cache.json`):
+/// On-disk app-list cache (`%APPDATA%\DroidNest\app-list-cache.json`):
 /// the last list read from a running Android, so tiles (with their
 /// per-language labels and already-cached icons) still show while
 /// Android is stopped. Clicking a cached tile boots Android and
@@ -837,6 +863,20 @@ fn run_bytes_with_timeout(
     } else {
         Err(String::from_utf8_lossy(&err).trim().to_string())
     }
+}
+
+/// `adb emu avd name` prints the name, then "OK". Errors print
+/// "error: ..." / "KO: ...". Only a clean first line counts.
+pub fn parse_emu_avd_name(text: &str) -> Option<String> {
+    let first = text.lines().map(|l| l.trim()).find(|l| !l.is_empty())?;
+    if first == "OK"
+        || first.starts_with("error")
+        || first.starts_with("KO")
+        || first.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(first.to_string())
 }
 
 fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<String, String> {
@@ -1159,7 +1199,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn acore_crash_detection() {
         let clean = "I ActivityManager: Start proc android.process.acore\n";
         assert_eq!(acore_crash_count(clean), 0);
@@ -1255,5 +1294,14 @@ mod tests {
             "com.tencent.mm/.ui.LauncherUI"
         );
         assert!(parse_resolved_activity("No activity found").is_none());
+    }
+
+    #[test]
+    fn emu_avd_name_parse() {
+        assert_eq!(parse_emu_avd_name("droidnest\nOK\n").as_deref(), Some("droidnest"));
+        assert_eq!(parse_emu_avd_name("windroid\r\nOK\r\n").as_deref(), Some("windroid"));
+        assert_eq!(parse_emu_avd_name("OK\n"), None);
+        assert_eq!(parse_emu_avd_name("error: closed"), None);
+        assert_eq!(parse_emu_avd_name(""), None);
     }
 }

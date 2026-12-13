@@ -87,7 +87,7 @@ pub fn parse_magisk_apk(json: &str) -> Option<(String, u64)> {
 fn fetch_magisk_apk_url() -> Result<(String, u64), String> {
     let mut resp = crate::download::agent()
         .get(MAGISK_RELEASE_API)
-        .header("User-Agent", "DroidNest/1.0.0")
+        .header("User-Agent", "DroidNest/1.1.0")
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| e.to_string())?;
@@ -182,7 +182,7 @@ fn extract_magisk_binaries(apk: &Path, dir: &Path) -> Result<(), String> {
 /// stock -> Magisk, lz4_legacy roundtrip identical).
 const PATCH_SCRIPT: &str = r#"#!/system/bin/sh
 set -e
-cd /data/local/tmp/windroid-magisk
+cd /data/local/tmp/droidnest-magisk
 chmod 755 magiskboot magisk magiskinit init-ld
 rm -f ramdisk.cpio ramdisk.cpio.orig ramdisk-magisk.img verify.cpio config magisk.xz init-ld.xz
 ./magiskboot decompress ramdisk.img ramdisk.cpio
@@ -286,11 +286,9 @@ fn magisk_patch_auto(
     let dir = crate::settings::data_dir().join("magisk-patch");
     extract_magisk_binaries(apk, &dir).map_err(|e| fail(&e))?;
     std::fs::write(dir.join("patch.sh"), PATCH_SCRIPT).map_err(|e| fail(&e.to_string()))?;
-    let remote = "/data/local/tmp/windroid-magisk";
-    let _ = adb.shell(
-        &["sh", "-c", &format!("mkdir -p {remote}")],
-        Duration::from_secs(20),
-    );
+    let remote = "/data/local/tmp/droidnest-magisk";
+    let mkdir = format!("mkdir -p {}", shell_quote(remote));
+    let _ = adb.shell(&[&mkdir], Duration::from_secs(20));
     for name in ["magiskboot", "magiskinit", "magisk", "init-ld", "patch.sh"] {
         adb.run(
             &[
@@ -434,10 +432,13 @@ pub fn verify_root(rt: &Runtime, log: &dyn Fn(String)) {
 
 // ---------- Shared folder ----------
 
-pub const SHARED_REMOTE: &str = "/sdcard/WinDroidShared";
+pub const SHARED_REMOTE: &str = "/sdcard/DroidNestShared";
+const LEGACY_SHARED_REMOTE: &str = "/sdcard/DroidNestShared";
 const MAX_SHARED_FILE: u64 = 512 * 1024 * 1024;
+const MAX_SHARED_DEPTH: usize = 32;
+const MAX_SHARED_FILES: usize = 100_000;
 
-/// `~/WinDroidShared` on every OS.
+/// `~/DroidNestShared` on every OS.
 pub fn shared_local_dir() -> PathBuf {
     crate::platform::shared_dir()
 }
@@ -449,38 +450,120 @@ pub struct SharedFile {
     pub mtime: i64,
 }
 
-fn walk_local(dir: &Path, base: &Path, out: &mut Vec<SharedFile>) {
+/// A relative path that is safe to materialise on the host AND
+/// to embed (quoted) in a device shell command. Remote names are
+/// guest-controlled: a crafted name like `../../x`, `a\b`,
+/// `C:evil` or one carrying control characters must never reach
+/// the host filesystem (path traversal / Windows drive / ADS).
+/// Hidden components are rejected too — sync temp files are
+/// hidden, so they can never be picked up as real files.
+pub fn valid_shared_rel(rel: &str) -> bool {
+    if rel.is_empty() || rel.len() > 1024 {
+        return false;
+    }
+    if rel.contains('\\') || rel.contains(':') || rel.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    // Windows-illegal characters would fail or alias on the host.
+    if rel.contains(['<', '>', '"', '|', '?', '*']) {
+        return false;
+    }
+    for comp in rel.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." || comp.starts_with('.') {
+            return false;
+        }
+        // Windows strips trailing dots/spaces and reserves device
+        // names; either would silently alias another file.
+        if comp.ends_with('.') || comp.ends_with(' ') {
+            return false;
+        }
+        let stem = comp.split('.').next().unwrap_or("").to_ascii_uppercase();
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem[3..].chars().all(|c| c.is_ascii_digit() && c != '0'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn local_path_for(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/').fold(base.to_path_buf(), |p, c| p.join(c))
+}
+
+fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}-{n}", std::process::id())
+}
+
+fn walk_local(dir: &Path, base: &Path, out: &mut Vec<SharedFile>, depth: usize) {
+    if depth > MAX_SHARED_DEPTH || out.len() >= MAX_SHARED_FILES {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for e in entries.flatten() {
+        if out.len() >= MAX_SHARED_FILES {
+            return;
+        }
         let name = e.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
+        // file_type() does not follow links: symlinks (to files
+        // or dirs, possibly outside the shared folder) are
+        // skipped entirely, never synced through.
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = e.path();
-        if path.is_dir() {
-            walk_local(&path, base, out);
-        } else if let Ok(m) = e.metadata() {
-            if m.len() <= MAX_SHARED_FILE {
-                let rel = path
-                    .strip_prefix(base)
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or(name);
-                let mtime = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                out.push(SharedFile { rel, size: m.len(), mtime });
+        if ft.is_dir() {
+            walk_local(&path, base, out, depth + 1);
+        } else if ft.is_file() {
+            if let Ok(m) = e.metadata() {
+                if m.len() <= MAX_SHARED_FILE {
+                    let rel = path
+                        .strip_prefix(base)
+                        .map(|r| {
+                            r.components()
+                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                .collect::<Vec<_>>()
+                                .join("/")
+                        })
+                        .unwrap_or(name);
+                    if !valid_shared_rel(&rel) {
+                        continue;
+                    }
+                    let mtime = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    out.push(SharedFile { rel, size: m.len(), mtime });
+                }
             }
         }
     }
 }
 
-/// Parse `find /sdcard/WinDroidShared -type f -exec stat -c '%s %Y %n' {} +`
-/// output into relative files. Pure, unit-tested.
+/// Parse `find /sdcard/DroidNestShared -type f -exec stat -c '%s %Y %n' {} +`
+/// output into relative files. Pure, unit-tested. Guest-controlled
+/// names are validated here, before any host path is built.
 pub fn parse_remote_stat(text: &str) -> Vec<SharedFile> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -494,7 +577,7 @@ pub fn parse_remote_stat(text: &str) -> Vec<SharedFile> {
         else {
             continue;
         };
-        if size > MAX_SHARED_FILE {
+        if size > MAX_SHARED_FILE || mtime < 0 {
             continue;
         }
         if let Some(rel) = path
@@ -502,7 +585,7 @@ pub fn parse_remote_stat(text: &str) -> Vec<SharedFile> {
             .strip_prefix(SHARED_REMOTE)
             .and_then(|r| r.strip_prefix('/'))
         {
-            if !rel.is_empty() && !rel.starts_with('.') {
+            if valid_shared_rel(rel) {
                 out.push(SharedFile {
                     rel: rel.to_string(),
                     size,
@@ -531,13 +614,273 @@ fn save_state(state: &SyncState) {
     let dir = crate::settings::data_dir();
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(text) = serde_json::to_string(state) {
-        let _ = std::fs::write(dir.join("shared-state-rust.json"), text);
+        // Atomic temp+rename: a crash mid-write must not leave a
+        // truncated state file (which would re-sync/conflict all).
+        let _ = crate::settings::atomic_write(
+            &dir.join("shared-state-rust.json"),
+            text.as_bytes(),
+        );
     }
+}
+
+/// Create dest's parent and prove, after resolving symlinks,
+/// that it is still inside the shared folder. A symlinked
+/// subdir pointing outside must not let a pull escape.
+fn checked_parent(base_canon: &Path, dest: &Path) -> Result<PathBuf, String> {
+    let parent = dest.parent().ok_or("no parent dir")?.to_path_buf();
+    std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+    let canon = std::fs::canonicalize(&parent).map_err(|e| e.to_string())?;
+    if canon != base_canon && !canon.starts_with(base_canon) {
+        return Err(format!("path escapes shared folder: {}", dest.display()));
+    }
+    Ok(parent)
+}
+
+/// Rename a pulled temp file over dest. A symlink at dest is
+/// removed first so the rename replaces the link itself, never
+/// writes through it to its target.
+fn install_temp(temp: &Path, dest: &Path) -> Result<(), String> {
+    if let Ok(m) = std::fs::symlink_metadata(dest) {
+        if m.file_type().is_symlink() {
+            std::fs::remove_file(dest).map_err(|e| e.to_string())?;
+        } else if m.is_dir() {
+            return Err(format!("destination is a directory: {}", dest.display()));
+        }
+    }
+    std::fs::rename(temp, dest).map_err(|e| e.to_string())
+}
+
+/// Pull `rel` from the guest into a hidden temp file in dest's
+/// (canonical-checked) parent directory; caller installs it with
+/// `install_temp`. The real file is only replaced by the final
+/// rename, so an interrupted pull never truncates it.
+fn pull_to_temp(
+    rt: &Runtime,
+    adb: &Adb,
+    local_dir: &Path,
+    base_canon: &Path,
+    rel: &str,
+    dest_rel: &str,
+    expected_size: u64,
+) -> Result<(PathBuf, PathBuf), String> {
+    if !valid_shared_rel(rel) || !valid_shared_rel(dest_rel) {
+        return Err(format!("unsafe shared path: {rel}"));
+    }
+    let dest = local_path_for(local_dir, dest_rel);
+    let parent = checked_parent(base_canon, &dest)?;
+    let temp = parent.join(format!(".droidnest-part-{}", unique_suffix()));
+    let _ = std::fs::remove_file(&temp);
+    let result = adb.run(
+        &[
+            "-s",
+            &rt.serial(),
+            "pull",
+            &format!("{SHARED_REMOTE}/{rel}"),
+            &temp.to_string_lossy(),
+        ],
+        Duration::from_secs(600),
+    );
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
+    let got = std::fs::metadata(&temp).map(|m| m.len()).unwrap_or(u64::MAX);
+    if got != expected_size {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!(
+            "pull size mismatch for {rel}: got {got}, want {expected_size}"
+        ));
+    }
+    Ok((temp, dest))
+}
+
+fn pull_file(
+    rt: &Runtime,
+    adb: &Adb,
+    local_dir: &Path,
+    base_canon: &Path,
+    rel: &str,
+    dest_rel: &str,
+    expected_size: u64,
+) -> Result<i64, String> {
+    let (temp, dest) = pull_to_temp(rt, adb, local_dir, base_canon, rel, dest_rel, expected_size)?;
+    if let Err(e) = install_temp(&temp, &dest) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
+    // Record the pulled file's real local mtime so the next
+    // round doesn't push it straight back.
+    Ok(std::fs::metadata(&dest)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0))
+}
+
+/// Push one local file: adb push to a hidden temp name in the
+/// same guest directory, then shell `mv` over the real name, so
+/// an interrupted push never truncates the guest copy. Every
+/// guest path in a shell command is single-quoted (adb joins
+/// shell args unquoted, so a name with spaces/`;` would
+/// otherwise split or inject). Returns the guest mtime after
+/// the move (0 when the stat could not be read).
+fn push_file(
+    rt: &Runtime,
+    adb: &Adb,
+    local_dir: &Path,
+    base_canon: &Path,
+    f: &SharedFile,
+) -> Result<i64, String> {
+    if !valid_shared_rel(&f.rel) {
+        return Err(format!("unsafe shared path: {}", f.rel));
+    }
+    let local = local_path_for(local_dir, &f.rel);
+    // Source must be a real file inside the shared folder, not a
+    // symlink planted after the walk.
+    if std::fs::symlink_metadata(&local)
+        .map(|m| m.file_type().is_symlink() || !m.is_file())
+        .unwrap_or(true)
+    {
+        return Err(format!("not a regular file: {}", local.display()));
+    }
+    let canon = std::fs::canonicalize(&local).map_err(|e| e.to_string())?;
+    if !canon.starts_with(base_canon) {
+        return Err(format!("path escapes shared folder: {}", local.display()));
+    }
+    let remote = format!("{SHARED_REMOTE}/{}", f.rel);
+    let parent = remote.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap();
+    let mkdir = format!("mkdir -p {} && echo WD_OK", shell_quote(&parent));
+    let out = adb.shell(&[&mkdir], Duration::from_secs(20))?;
+    if !out.contains("WD_OK") {
+        return Err(format!("mkdir failed on device for {parent}"));
+    }
+    let temp_remote = format!("{parent}/.droidnest-part-{}", unique_suffix());
+    let cleanup = |adb: &Adb| {
+        let rm = format!("rm -f {}", shell_quote(&temp_remote));
+        let _ = adb.shell(&[&rm], Duration::from_secs(20));
+    };
+    if let Err(e) = adb.run(
+        &["-s", &rt.serial(), "push", &local.to_string_lossy(), &temp_remote],
+        Duration::from_secs(600),
+    ) {
+        cleanup(adb);
+        return Err(e);
+    }
+    // If the local file changed under us, don't install a torn
+    // copy as if it were the recorded version; retry next round.
+    let now = std::fs::metadata(&local).ok();
+    let (size_now, mtime_now) = match &now {
+        Some(m) => (
+            m.len(),
+            m.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+        ),
+        None => (u64::MAX, 0),
+    };
+    if size_now != f.size || (mtime_now - f.mtime).abs() > 2 {
+        cleanup(adb);
+        return Err(format!("local file changed during push: {}", f.rel));
+    }
+    let mv = format!(
+        "mv -f {} {} && echo WD_OK",
+        shell_quote(&temp_remote),
+        shell_quote(&remote)
+    );
+    match adb.shell(&[&mv], Duration::from_secs(60)) {
+        Ok(out) if out.contains("WD_OK") => {}
+        Ok(out) => {
+            cleanup(adb);
+            return Err(format!("mv failed on device for {}: {}", f.rel, out.trim()));
+        }
+        Err(e) => {
+            cleanup(adb);
+            return Err(e);
+        }
+    }
+    let stat = format!("stat -c '%s %Y' {}", shell_quote(&remote));
+    let rmtime = adb
+        .shell(&[&stat], Duration::from_secs(20))
+        .ok()
+        .and_then(|out| {
+            let mut it = out.split_whitespace();
+            let size: u64 = it.next()?.parse().ok()?;
+            let mtime: i64 = it.next()?.parse().ok()?;
+            (size == f.size).then_some(mtime)
+        })
+        .unwrap_or(0);
+    Ok(rmtime)
+}
+
+/// `dir/name.ext` -> `dir/name.conflict-<mtime>-<size>.ext`,
+/// deterministic so repeated conflict rounds don't pile up copies.
+fn conflict_rel(rel: &str, remote_mtime: i64, size: u64) -> String {
+    let (dir, name) = match rel.rsplit_once('/') {
+        Some((d, n)) => (format!("{d}/"), n),
+        None => (String::new(), rel),
+    };
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => {
+            format!("{dir}{stem}.conflict-{remote_mtime}-{size}.{ext}")
+        }
+        _ => format!("{dir}{name}.conflict-{remote_mtime}-{size}"),
+    }
+}
+
+/// Rels (exact) that collide case-insensitively with a different
+/// rel — including directory prefixes — on either side. On a
+/// case-insensitive host FS these would overwrite each other,
+/// so they are skipped this round instead of synced.
+fn case_collisions<'a>(rels: impl Iterator<Item = &'a str>) -> std::collections::HashSet<String> {
+    let mut by_lower: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    let all: Vec<&str> = rels.collect();
+    for rel in &all {
+        let mut prefix = String::new();
+        for comp in rel.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(comp);
+            by_lower
+                .entry(prefix.to_lowercase())
+                .or_default()
+                .insert(prefix.clone());
+        }
+    }
+    let colliding: std::collections::HashSet<String> = by_lower
+        .into_iter()
+        .filter(|(_, exact)| exact.len() > 1)
+        .map(|(lower, _)| lower)
+        .collect();
+    let mut out = std::collections::HashSet::new();
+    for rel in all {
+        let mut prefix = String::new();
+        for comp in rel.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(comp);
+            if colliding.contains(&prefix.to_lowercase()) {
+                out.insert(rel.to_string());
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// One two-way sync round. Returns (pushed, pulled).
 /// Deletions are NOT propagated (a file deleted on one side is
 /// copied back) — same safe semantics as the Electron sharer.
+/// If both sides changed since the last synced state, neither
+/// overwrites the other: the guest version is kept locally as a
+/// `.conflict-<mtime>-<size>` copy and the local version is
+/// pushed, so both survive (the conflict copy syncs up next
+/// round). Identical content (hash-equal) is not a conflict.
 pub fn shared_sync_once(rt: &Runtime) -> Result<(usize, usize), String> {
     let adb = Adb::new(rt);
     if adb.device_state() != "device" {
@@ -545,101 +888,194 @@ pub fn shared_sync_once(rt: &Runtime) -> Result<(usize, usize), String> {
     }
     let local_dir = shared_local_dir();
     std::fs::create_dir_all(&local_dir).map_err(|e| e.to_string())?;
-    let _ = adb.shell(
-        &["mkdir", "-p", SHARED_REMOTE],
-        Duration::from_secs(20),
+    let base_canon = std::fs::canonicalize(&local_dir).map_err(|e| e.to_string())?;
+    // Rename the pre-rename shared folder inside Android once,
+    // so files only on the device side are not stranded.
+    let mkdir = format!(
+        "if [ -d {LEGACY_SHARED_REMOTE} ] && [ ! -d {SHARED_REMOTE} ]; then mv {LEGACY_SHARED_REMOTE} {SHARED_REMOTE}; fi; mkdir -p {SHARED_REMOTE} && echo WD_OK"
     );
+    let out = adb.shell(&[&mkdir], Duration::from_secs(20))?;
+    if !out.contains("WD_OK") {
+        return Err("could not create shared folder on device".to_string());
+    }
+    // Guest listing first: deciding push vs pull vs conflict
+    // needs both sides plus the last synced state. A failed
+    // listing aborts the round rather than looking like "guest
+    // empty" (which would push everything back over it).
+    let find = format!(
+        "find {SHARED_REMOTE} -type f -exec stat -c '%s %Y %n' {{}} + 2>/dev/null; echo WD_FIND_DONE"
+    );
+    let remote_text = adb.shell(&[&find], Duration::from_secs(60))?;
+    if !remote_text.contains("WD_FIND_DONE") {
+        return Err("could not list shared folder on device".to_string());
+    }
+    let mut locals = Vec::new();
+    walk_local(&local_dir, &local_dir, &mut locals, 0);
+    let remotes = parse_remote_stat(&remote_text);
+
+    let local_map: std::collections::HashMap<&str, &SharedFile> =
+        locals.iter().map(|f| (f.rel.as_str(), f)).collect();
+    let remote_map: std::collections::HashMap<&str, &SharedFile> =
+        remotes.iter().map(|f| (f.rel.as_str(), f)).collect();
+    let skip = case_collisions(
+        locals.iter().map(|f| f.rel.as_str()).chain(remotes.iter().map(|f| f.rel.as_str())),
+    );
+
     let mut state = load_state();
     let (mut pushed, mut pulled) = (0usize, 0usize);
+    let mut first_error: Option<String> = None;
+    let mut note_err = |e: String| {
+        if first_error.is_none() {
+            first_error = Some(e);
+        }
+    };
 
-    // Local -> device
-    let mut locals = Vec::new();
-    walk_local(&local_dir, &local_dir, &mut locals);
-    for f in &locals {
-        let changed = match state.get(&f.rel) {
-            Some((size, lmtime, _, _)) => {
-                *size != f.size || (*lmtime - f.mtime).abs() > 2
-            }
-            None => true,
-        };
-        if !changed {
+    let mut rels: Vec<&str> = local_map.keys().chain(remote_map.keys()).copied().collect();
+    rels.sort_unstable();
+    rels.dedup();
+    for rel in rels {
+        if skip.contains(rel) || !valid_shared_rel(rel) {
             continue;
         }
-        let remote = format!("{SHARED_REMOTE}/{}", f.rel);
-        if let Some(parent) = remote.rsplit_once('/').map(|(p, _)| p.to_string()) {
-            let _ = adb.shell(&["mkdir", "-p", &parent], Duration::from_secs(20));
-        }
-        let local = local_dir.join(f.rel.replace('/', "\\"));
-        let local_arg = if cfg!(windows) {
-            local.to_string_lossy().into_owned()
-        } else {
-            local_dir.join(&f.rel).to_string_lossy().into_owned()
+        let local = local_map.get(rel).copied();
+        let remote = remote_map.get(rel).copied();
+        let prev = state.get(rel).cloned();
+        // Changed since last sync? With no baseline, a file on
+        // both sides that differs counts as changed on both.
+        let (local_changed, remote_changed) = match (&prev, local, remote) {
+            (Some((size, lmtime, rmtime, dir)), l, r) => (
+                l.map(|f| f.size != *size || (f.mtime - lmtime).abs() > 2)
+                    .unwrap_or(false),
+                r.map(|f| {
+                    f.size != *size
+                        || (*rmtime != 0 && (f.mtime - rmtime).abs() > 2)
+                        // Legacy state after a push recorded no
+                        // guest mtime; same size = our own push.
+                        && !(dir == "up" && *rmtime == 0 && f.size == *size)
+                })
+                .unwrap_or(false),
+            ),
+            (None, Some(l), Some(r)) => {
+                let same = l.size == r.size && (l.mtime - r.mtime).abs() <= 2;
+                (!same, !same)
+            }
+            (None, Some(_), None) => (true, false),
+            (None, None, Some(_)) => (false, true),
+            _ => (false, false),
         };
-        adb.run(
-            &["-s", &rt.serial(), "push", &local_arg, &remote],
-            Duration::from_secs(600),
-        )?;
-        state.insert(f.rel.clone(), (f.size, f.mtime, 0, "up".to_string()));
-        pushed += 1;
-    }
 
-    // Device -> local
-    let remote_text = adb
-        .shell(
-            &[
-                "sh",
-                "-c",
-                &format!("find {SHARED_REMOTE} -type f -exec stat -c '%s %Y %n' {{}} + 2>/dev/null"),
-            ],
-            Duration::from_secs(60),
-        )
-        .unwrap_or_default();
-    for r in parse_remote_stat(&remote_text) {
-        let skip = match state.get(&r.rel) {
-            Some((size, _, rmtime, dir)) => {
-                *size == r.size
-                    && ((*rmtime - r.mtime).abs() <= 2 || dir == "up")
+        match (local, remote) {
+            (Some(l), Some(r)) if local_changed && remote_changed => {
+                // Both changed: keep both. Pull the guest copy
+                // to a temp first; hash-equal means no conflict.
+                match pull_to_temp(rt, &adb, &local_dir, &base_canon, rel, rel, r.size) {
+                    Ok((temp, dest)) => {
+                        let identical = l.size == r.size
+                            && match (
+                                crate::download::sha256_file(&temp),
+                                crate::download::sha256_file(&dest),
+                            ) {
+                                (Ok(a), Ok(b)) => a == b,
+                                _ => false,
+                            };
+                        if identical {
+                            let _ = std::fs::remove_file(&temp);
+                            state.insert(
+                                rel.to_string(),
+                                (l.size, l.mtime, r.mtime, "down".to_string()),
+                            );
+                            continue;
+                        }
+                        // Pick a free conflict name (deterministic
+                        // first choice; an existing same-size copy
+                        // is the one we already preserved).
+                        let mut crel = conflict_rel(rel, r.mtime, r.size);
+                        let mut n = 2;
+                        loop {
+                            let cpath = local_path_for(&local_dir, &crel);
+                            match std::fs::metadata(&cpath) {
+                                Ok(m) if m.len() == r.size => break,
+                                Ok(_) => {
+                                    crel = format!("{}.{}", conflict_rel(rel, r.mtime, r.size), n);
+                                    n += 1;
+                                    if n > 100 {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let cpath = local_path_for(&local_dir, &crel);
+                        let already = std::fs::metadata(&cpath)
+                            .map(|m| m.len() == r.size)
+                            .unwrap_or(false);
+                        if already {
+                            let _ = std::fs::remove_file(&temp);
+                        } else if let Err(e) = install_temp(&temp, &cpath) {
+                            let _ = std::fs::remove_file(&temp);
+                            note_err(e);
+                            continue;
+                        } else {
+                            pulled += 1;
+                        }
+                        // Local version takes the original name.
+                        match push_file(rt, &adb, &local_dir, &base_canon, l) {
+                            Ok(rmtime) => {
+                                state.insert(
+                                    rel.to_string(),
+                                    (l.size, l.mtime, rmtime, "up".to_string()),
+                                );
+                                pushed += 1;
+                            }
+                            Err(e) => note_err(e),
+                        }
+                    }
+                    Err(e) => note_err(e),
+                }
             }
-            None => false,
-        };
-        if skip {
-            if let Some(entry) = state.get_mut(&r.rel) {
-                entry.2 = r.mtime;
+            (Some(l), _) if local_changed || remote.is_none() => {
+                match push_file(rt, &adb, &local_dir, &base_canon, l) {
+                    Ok(rmtime) => {
+                        state.insert(
+                            rel.to_string(),
+                            (l.size, l.mtime, rmtime, "up".to_string()),
+                        );
+                        pushed += 1;
+                    }
+                    Err(e) => note_err(e),
+                }
             }
-            continue;
+            (_, Some(r)) if remote_changed || local.is_none() => {
+                match pull_file(rt, &adb, &local_dir, &base_canon, rel, rel, r.size) {
+                    Ok(lmtime) => {
+                        state.insert(
+                            rel.to_string(),
+                            (r.size, lmtime, r.mtime, "down".to_string()),
+                        );
+                        pulled += 1;
+                    }
+                    Err(e) => note_err(e),
+                }
+            }
+            (Some(l), Some(r)) => {
+                // Unchanged: refresh recorded mtimes (fills in a
+                // legacy 0 guest mtime so later edits are seen).
+                state.insert(
+                    rel.to_string(),
+                    (l.size, l.mtime, r.mtime, "down".to_string()),
+                );
+            }
+            _ => {}
         }
-        let local = local_dir.join(r.rel.replace('/', "\\"));
-        if let Some(parent) = local.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let local_arg = if cfg!(windows) {
-            local.to_string_lossy().into_owned()
-        } else {
-            local_dir.join(&r.rel).to_string_lossy().into_owned()
-        };
-        adb.run(
-            &[
-                "-s",
-                &rt.serial(),
-                "pull",
-                &format!("{SHARED_REMOTE}/{}", r.rel),
-                &local_arg,
-            ],
-            Duration::from_secs(600),
-        )?;
-        // Record the pulled file's real local mtime so the next
-        // round doesn't push it straight back.
-        let lmtime = std::fs::metadata(&local_arg)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        state.insert(r.rel.clone(), (r.size, lmtime, r.mtime, "down".to_string()));
-        pulled += 1;
     }
+    // Drop state for files gone from both sides; keep entries
+    // for case-collision-skipped files so they resume cleanly.
+    state.retain(|rel, _| local_map.contains_key(rel.as_str()) || remote_map.contains_key(rel.as_str()));
     save_state(&state);
-    Ok((pushed, pulled))
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok((pushed, pulled)),
+    }
 }
 
 // ---------- Render quality ----------
@@ -694,15 +1130,60 @@ mod tests {
 
     #[test]
     fn parse_remote_files() {
-        let text = "100 1700000000 /sdcard/WinDroidShared/a.txt\n\
-                    200 1700000001 /sdcard/WinDroidShared/sub/b c.png\n\
+        let text = "100 1700000000 /sdcard/DroidNestShared/a.txt\n\
+                    200 1700000001 /sdcard/DroidNestShared/sub/b c.png\n\
                     junk line\n\
-                    999999999999 1 /sdcard/WinDroidShared/huge.bin\n";
+                    999999999999 1 /sdcard/DroidNestShared/huge.bin\n";
         let files = parse_remote_stat(text);
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].rel, "a.txt");
         assert_eq!(files[1].rel, "sub/b c.png");
         assert_eq!(files[1].size, 200);
+    }
+
+    #[test]
+    fn remote_traversal_rejected() {
+        let text = "1 1700000000 /sdcard/DroidNestShared/../../evil.txt\n\
+                    1 1700000000 /sdcard/DroidNestShared/a\\b.txt\n\
+                    1 1700000000 /sdcard/DroidNestShared/C:evil.txt\n\
+                    1 1700000000 /sdcard/DroidNestShared/sub/../evil.txt\n\
+                    1 1700000000 /sdcard/DroidNestShared/.hidden\n\
+                    1 1700000000 /sdcard/DroidNestShared/ok.txt\n";
+        let files = parse_remote_stat(text);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rel, "ok.txt");
+        assert!(!valid_shared_rel("a\u{7}b.txt"));
+        assert!(!valid_shared_rel("/abs.txt"));
+        assert!(!valid_shared_rel("a//b.txt"));
+        assert!(valid_shared_rel("sub/b c.png"));
+    }
+
+    #[test]
+    fn case_collision_and_conflict_names() {
+        let skip = case_collisions(["Foo.txt", "foo.txt", "bar.txt", "Dir/a.txt", "dir/b.txt"].into_iter());
+        assert!(skip.contains("Foo.txt") && skip.contains("foo.txt"));
+        assert!(skip.contains("Dir/a.txt") && skip.contains("dir/b.txt"));
+        assert!(!skip.contains("bar.txt"));
+        assert_eq!(conflict_rel("a.txt", 42, 7), "a.conflict-42-7.txt");
+        assert_eq!(conflict_rel("sub/noext", 42, 7), "sub/noext.conflict-42-7");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_local_skips_symlinks() {
+        let dir = std::env::temp_dir().join(format!("droidnest-walk-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("real.txt"), b"x").unwrap();
+        std::fs::write(dir.join("sub/nested.txt"), b"y").unwrap();
+        std::os::unix::fs::symlink("/etc", dir.join("linkdir")).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", dir.join("link.txt")).unwrap();
+        let mut out = Vec::new();
+        walk_local(&dir, &dir, &mut out, 0);
+        let mut rels: Vec<&str> = out.iter().map(|f| f.rel.as_str()).collect();
+        rels.sort_unstable();
+        assert_eq!(rels, ["real.txt", "sub/nested.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -715,7 +1196,7 @@ mod tests {
 
     #[test]
     fn sniff_magics() {
-        let dir = std::env::temp_dir().join("windroid-lab-test");
+        let dir = std::env::temp_dir().join("droidnest-lab-test");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("r.img");
         std::fs::write(&p, [0x1f, 0x8b, 8, 0, 0, 0]).unwrap();

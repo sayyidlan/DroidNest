@@ -202,9 +202,15 @@ pub fn fs_bytes(file: &Path) -> u64 {
         head[1024 + 0x19],
         head[1024 + 0x1A],
         head[1024 + 0x1B],
-    ]) & 0xffff;
+    ]);
+    // ext4 block sizes are 1K/2K/4K (log 0..=2). Anything else is
+    // a corrupt/hostile header: shifting by it would overflow,
+    // and masking it would invent a capacity. Report 0.
+    if log_block > 2 {
+        return 0;
+    }
     let block_size = 1024u64 << log_block;
-    blocks_lo * block_size
+    blocks_lo.checked_mul(block_size).unwrap_or(0)
 }
 
 fn patch_incompat(file: &Path, set: bool) -> std::io::Result<()> {
@@ -264,6 +270,24 @@ mod tests {
         ]);
         assert_eq!(incompat & INCOMPAT_ENCRYPT, 0);
         assert_ne!(incompat & INCOMPAT_FILETYPE, 0);
+    }
+
+    #[test]
+    fn fs_bytes_rejects_bad_log_block() {
+        let dir = std::env::temp_dir().join(format!("droidnest-userdata-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("userdata-qemu.img");
+        std::fs::write(&p, build_empty_ext4(64, false)).unwrap();
+        assert_eq!(fs_bytes(&p), 64 * 1024 * 1024);
+        // Corrupt s_log_block_size: must return 0, not overflow.
+        let mut img = build_empty_ext4(8, false);
+        img[1024 + 0x18..1024 + 0x1C].copy_from_slice(&63u32.to_le_bytes());
+        std::fs::write(&p, &img).unwrap();
+        assert_eq!(fs_bytes(&p), 0);
+        img[1024 + 0x18..1024 + 0x1C].copy_from_slice(&3u32.to_le_bytes());
+        std::fs::write(&p, &img).unwrap();
+        assert_eq!(fs_bytes(&p), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -738,6 +738,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
+name = "droidnest"
+version = "1.1.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "flate2",
+ "image",
+ "rfd",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ureq",
+ "winres",
+ "xz2",
+ "zip",
+]
+
+[[package]]
 name = "ecolor"
 version = "0.31.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3846,25 +3865,6 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
-
-[[package]]
-name = "windroid"
-version = "1.0.0"
-dependencies = [
- "eframe",
- "egui",
- "flate2",
- "image",
- "rfd",
- "ruzstd",
- "serde",
- "serde_json",
- "sha2",
- "ureq",
- "winres",
- "xz2",
- "zip",
-]
 
 [[package]]
 name = "winit"

@@ -14,7 +14,229 @@ use crate::platform;
 use crate::procutil;
 use crate::settings::{self, Settings};
 use crate::userdata;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+// ---- Archive extraction safety caps ----
+// A runtime/component package is a few thousand entries and a
+// few GB uncompressed. These ceilings are far above legitimate
+// packages and far below zip-bomb territory.
+const MAX_ZIP_ENTRIES: usize = 100_000;
+const MAX_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+const MAX_ZIP_NAME_BYTES: usize = 4096;
+/// Expanded system/vendor/userdata image ceiling.
+const MAX_EXPAND_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
+/// One path component safe on every OS: non-empty, not `.`/`..`,
+/// no colon (drive letter / NTFS alternate data stream), no
+/// control or Windows-illegal characters, no trailing dot/space
+/// (Win32 strips them, collapsing distinct names), not a DOS
+/// device name.
+fn safe_component(part: &str) -> bool {
+    if part.is_empty()
+        || part == "."
+        || part == ".."
+        || part.len() > 255
+        || part.ends_with(['.', ' '])
+        || part
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*' | '/' | '\\'))
+    {
+        return false;
+    }
+    let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+/// Validate a zip entry name and return its path relative to the
+/// extraction root, with `prefix` stripped. Returns None for
+/// anything that could escape `dest` or collide on Windows:
+/// absolute/drive/UNC names, `..` or `.` components anywhere
+/// (even ones that would cancel out), empty components, colon
+/// (ADS), trailing dot/space, device names. The entry's
+/// `enclosed_name()` must also agree (all-Normal components);
+/// it alone is NOT sufficient — it normalizes `a/../b` to `b`
+/// and strips a leading `/`, so the raw name is checked too.
+/// `Ok(None)` = entry outside the prefix (skipped by caller);
+/// `Err(())` = unsafe name inside the prefix.
+fn safe_entry_rel<R: std::io::Read>(
+    entry: &zip::read::ZipFile<'_, R>,
+    prefix: &str,
+) -> Result<Option<PathBuf>, ()> {
+    let raw = entry.name().map_err(|_| ())?.into_owned();
+    if raw.len() > MAX_ZIP_NAME_BYTES {
+        return Err(());
+    }
+    let name = raw.replace('\\', "/");
+    // The prefix itself comes from an entry name; it must be a
+    // plain relative folder chain.
+    if !prefix.is_empty()
+        && !prefix
+            .trim_end_matches('/')
+            .split('/')
+            .all(safe_component)
+    {
+        return Err(());
+    }
+    let Some(rel) = name.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    if rel.is_empty() {
+        return Ok(Some(PathBuf::new()));
+    }
+    // enclosed_name cross-check: must exist and be all Normal.
+    let enclosed = entry.enclosed_name().ok_or(())?;
+    if !enclosed
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(());
+    }
+    let mut out = PathBuf::new();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            // Only a single trailing slash (directory entry).
+            if i == parts.len() - 1 && i > 0 {
+                break;
+            }
+            return Err(());
+        }
+        if !safe_component(part) {
+            return Err(());
+        }
+        out.push(part);
+    }
+    if out.as_os_str().is_empty() {
+        return Err(());
+    }
+    Ok(Some(out))
+}
+
+/// Refuse to write through a symlinked ancestor below `dest`:
+/// an earlier entry (or a pre-planted link in an existing
+/// runtime folder) must not redirect a later entry outside.
+/// `dest` itself may be a symlink (user-chosen folder).
+fn ensure_no_symlink_ancestors(dest: &Path, rel: &Path) -> Result<(), String> {
+    let mut cur = dest.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(comp.as_os_str());
+        if cur
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!("refusing to extract through symlinked folder {}", cur.display()));
+        }
+    }
+    Ok(())
+}
+
+/// If `out_path` itself is a symlink, remove the link (never
+/// write through it). Directories are left for create_dir_all
+/// after the ancestor check.
+fn remove_symlink_leaf(out_path: &Path) {
+    if out_path
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = std::fs::remove_file(out_path);
+    }
+}
+
+/// A symlink target from the archive is only created when it is
+/// relative and, resolved lexically from the link's folder,
+/// stays inside the extraction root. Absolute, drive, UNC,
+/// colon/ADS and trailing-dot/space targets are refused.
+fn safe_symlink_target(rel: &Path, target: &str) -> bool {
+    if target.is_empty()
+        || target.len() > MAX_ZIP_NAME_BYTES
+        || target.starts_with(['/', '\\'])
+        || target.contains('\\')
+        || target.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    // Depth of the link's parent folder inside the root.
+    let mut depth = rel
+        .parent()
+        .map(|p| p.components().count())
+        .unwrap_or(0) as i64;
+    for part in target.split('/') {
+        match part {
+            "" => return false,
+            "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {
+                if !safe_component(part) {
+                    return false;
+                }
+                depth += 1;
+            }
+        }
+    }
+    true
+}
+
+/// Copy an entry with a hard byte cap (`take(limit)` + probe), so a
+/// lying header / decompression bomb aborts instead of filling
+/// the disk. Returns bytes written.
+fn copy_capped<R: std::io::Read>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    out: &mut std::fs::File,
+    cap: u64,
+) -> std::io::Result<u64> {
+    use std::io::Read;
+    let written = std::io::copy(&mut entry.by_ref().take(cap), out)?;
+    if written == cap {
+        // Probe for one byte past the cap without writing it:
+        // returning cap + 1 makes the caller's size check fail.
+        let mut extra = [0u8; 1];
+        if entry.read(&mut extra)? > 0 {
+            return Ok(cap.saturating_add(1));
+        }
+    }
+    Ok(written)
+}
+
+/// Pre-scan an archive: entry-count, per-entry and total
+/// uncompressed caps, name-length cap. Returns total bytes.
+fn scan_archive_caps(
+    archive: &mut zip::ZipArchive<std::io::BufReader<std::fs::File>>,
+) -> Result<u64, String> {
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err("archive has too many entries".to_string());
+    }
+    let mut total: u64 = 0;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| e.to_string())?;
+        if entry.name().map(|n| n.len()).unwrap_or(usize::MAX) > MAX_ZIP_NAME_BYTES {
+            return Err("archive entry name too long".to_string());
+        }
+        if entry.size() > MAX_ZIP_ENTRY_BYTES {
+            return Err("archive entry too large".to_string());
+        }
+        total = total
+            .checked_add(entry.size())
+            .filter(|t| *t <= MAX_ZIP_TOTAL_BYTES)
+            .ok_or_else(|| "archive uncompressed size too large".to_string())?;
+    }
+    Ok(total)
+}
 
 pub const AVD_NAME: &str = "droidnest";
 /// Pre-rename AVD name. The emulator window title shows the AVD
@@ -245,14 +467,15 @@ pub fn unpack_runtime_zip(
     let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))
         .map_err(|e| log_fill(&log_fill(&log_strings().err_corrupt, "what", "runtime.zip"), "error", &e.to_string()))?;
 
+    // Entry/total caps before writing a single byte.
+    let total_bytes = scan_archive_caps(&mut archive)
+        .map_err(|e| log_fill(&log_fill(&log_strings().err_corrupt, "what", "runtime.zip"), "error", &e))?;
     // Find the prefix to strip by locating emulator/emulator.exe.
-    let mut total_bytes: u64 = 0;
     let mut names: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
             .map_err(|e| log_fill(&log_fill(&log_strings().err_read, "what", "runtime.zip"), "error", &e.to_string()))?;
-        total_bytes += entry.size();
         names.push(entry.name().map(|n| n.into_owned()).unwrap_or_default());
     }
     let Some(prefix) = zip_prefix(names.iter().map(|s| s.as_str())) else {
@@ -277,22 +500,26 @@ pub fn unpack_runtime_zip(
         let mut entry = archive
             .by_index(i)
             .map_err(|e| log_fill(&log_fill(&log_strings().err_read, "what", "runtime.zip"), "error", &e.to_string()))?;
-        let name = entry
-            .name()
-            .map(|n| n.replace('\\', "/"))
-            .unwrap_or_default();
-        let Some(rel) = name.strip_prefix(&prefix) else {
-            continue; // outside the runtime tree (e.g. readme at root)
+        // Zip-slip guard: enclosed_name + raw-name component
+        // validation (.., absolute, colon/ADS, trailing dot).
+        // Unsafe names abort the whole unpack — a package that
+        // tries to escape is not partially trusted.
+        let rel = match safe_entry_rel(&entry, &prefix) {
+            Ok(Some(rel)) if !rel.as_os_str().is_empty() => rel,
+            Ok(_) => continue, // outside the runtime tree / prefix itself
+            Err(()) => {
+                return Err(log_fill(
+                    &log_fill(&log_strings().err_corrupt, "what", "runtime.zip"),
+                    "error",
+                    "unsafe entry name",
+                ))
+            }
         };
-        if rel.is_empty() {
-            continue;
-        }
-        // Zip-slip guard: never write outside dest.
-        if rel.split('/').any(|part| part == "..") {
-            continue;
-        }
-        let out_path = dest.join(rel);
+        ensure_no_symlink_ancestors(dest, &rel)
+            .map_err(|e| log_fill(&log_fill(&log_strings().err_corrupt, "what", "runtime.zip"), "error", &e))?;
+        let out_path = dest.join(&rel);
         if entry.is_dir() {
+            remove_symlink_leaf(&out_path);
             std::fs::create_dir_all(&out_path)
                 .map_err(|e| log_fill(&log_fill(&log_strings().err_create, "what", &out_path.display().to_string()), "error", &e.to_string()))?;
             continue;
@@ -311,13 +538,16 @@ pub fn unpack_runtime_zip(
             {
                 use std::io::Read;
                 let mut target = String::new();
-                let _ = entry.read_to_string(&mut target);
+                // Cap the target read; a symlink target is a path.
+                let _ = entry
+                    .by_ref()
+                    .take((MAX_ZIP_NAME_BYTES + 1) as u64)
+                    .read_to_string(&mut target);
+                remove_symlink_leaf(&out_path);
                 let _ = std::fs::remove_file(&out_path);
-                // Only relative targets inside the tree.
-                if !target.is_empty()
-                    && !target.starts_with('/')
-                    && !target.split('/').any(|part| part == "..")
-                {
+                // Only relative targets staying inside the tree
+                // (`../lib64/...` from a sibling folder is fine).
+                if safe_symlink_target(&rel, &target) {
                     let _ = std::os::unix::fs::symlink(&target, &out_path);
                 }
                 done_bytes += entry.size();
@@ -329,10 +559,13 @@ pub fn unpack_runtime_zip(
                 continue;
             }
         }
+        remove_symlink_leaf(&out_path);
         let mut out = std::fs::File::create(&out_path)
             .map_err(|e| log_fill(&log_fill(&log_strings().err_write, "what", &out_path.display().to_string()), "error", &e.to_string()))?;
         let declared = entry.size();
-        let written = std::io::copy(&mut entry, &mut out)
+        // take(declared) cap: never write more than declared,
+        // and the declared size was already cap-checked.
+        let written = copy_capped(&mut entry, &mut out, declared)
             .map_err(|e| log_fill(&log_fill(&log_strings().err_corrupt, "what", &out_path.display().to_string()), "error", &e.to_string()))?;
         drop(out);
         #[cfg(unix)]
@@ -497,26 +730,52 @@ pub fn expand_compressed_images(root: &Path, log: &dyn Fn(String)) -> Result<(),
 }
 
 fn expand_one(src: &Path, dst: &Path) -> Result<(), String> {
+    expand_one_capped(src, dst, MAX_EXPAND_BYTES)
+}
+
+fn expand_one_capped(src: &Path, dst: &Path, cap: u64) -> Result<(), String> {
+    use std::io::Read;
     let input = std::fs::File::open(src).map_err(|e| e.to_string())?;
     let reader = std::io::BufReader::with_capacity(1 << 20, input);
+    // Never expand through a pre-planted symlink.
+    remove_symlink_leaf(dst);
     let output = std::fs::File::create(dst).map_err(|e| e.to_string())?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, output);
     let name = src.file_name().unwrap_or_default().to_string_lossy();
-    if name.ends_with(".zst") {
+    // take(cap) + one-byte probe: a decompression bomb aborts
+    // at the cap instead of filling the disk; the caller
+    // deletes the partial .part on error.
+    let written = if name.ends_with(".zst") {
         // Pure-Rust zstd decoder (ruzstd): the slim runtime package
         // ships system.img.zst — fast to expand, no C toolchain.
         let mut dec = ruzstd::decoding::StreamingDecoder::new(reader)
             .map_err(|e| e.to_string())?;
-        std::io::copy(&mut dec, &mut writer).map_err(|e| e.to_string())?;
+        let n = std::io::copy(&mut dec.by_ref().take(cap), &mut writer)
+            .map_err(|e| e.to_string())?;
+        if n == cap && dec.read(&mut [0u8; 1]).map_err(|e| e.to_string())? > 0 {
+            return Err("expanded image exceeds size cap".to_string());
+        }
+        n
     } else if name.ends_with(".xz") {
         // Native liblzma (statically built): pure-Rust xz decoding of
         // the 1.3GB system image takes many minutes; this takes <1.
         let mut xz = xz2::read::XzDecoder::new(reader);
-        std::io::copy(&mut xz, &mut writer).map_err(|e| e.to_string())?;
+        let n = std::io::copy(&mut xz.by_ref().take(cap), &mut writer)
+            .map_err(|e| e.to_string())?;
+        if n == cap && xz.read(&mut [0u8; 1]).map_err(|e| e.to_string())? > 0 {
+            return Err("expanded image exceeds size cap".to_string());
+        }
+        n
     } else {
         let mut gz = flate2::read::GzDecoder::new(reader);
-        std::io::copy(&mut gz, &mut writer).map_err(|e| e.to_string())?;
-    }
+        let n = std::io::copy(&mut gz.by_ref().take(cap), &mut writer)
+            .map_err(|e| e.to_string())?;
+        if n == cap && gz.read(&mut [0u8; 1]).map_err(|e| e.to_string())? > 0 {
+            return Err("expanded image exceeds size cap".to_string());
+        }
+        n
+    };
+    let _ = written;
     use std::io::Write;
     writer.flush().map_err(|e| e.to_string())?;
     Ok(())
@@ -721,17 +980,69 @@ pub fn legacy_avd_pending(avd_home: &Path) -> bool {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    copy_dir_recursive_depth(src, dst, 0)
+}
+
+fn copy_dir_recursive_depth(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
+    if depth > 32 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "directory nesting too deep",
+        ));
+    }
     std::fs::create_dir_all(dst)?;
     for e in std::fs::read_dir(src)? {
         let e = e?;
         let to = dst.join(e.file_name());
-        if e.file_type()?.is_dir() {
-            copy_dir_recursive(&e.path(), &to)?;
-        } else {
+        let ft = e.file_type()?;
+        if ft.is_dir() {
+            copy_dir_recursive_depth(&e.path(), &to, depth + 1)?;
+        } else if ft.is_symlink() {
+            // Never follow a symlinked file/dir out of the AVD
+            // during migration; recreate the link itself.
+            #[cfg(unix)]
+            {
+                let target = std::fs::read_link(e.path())?;
+                let _ = std::fs::remove_file(&to);
+                std::os::unix::fs::symlink(&target, &to)?;
+            }
+            #[cfg(not(unix))]
+            {
+                // Windows AVDs do not contain symlinks; skip
+                // rather than follow one to an arbitrary file.
+                continue;
+            }
+        } else if ft.is_file() {
             std::fs::copy(e.path(), &to)?;
         }
     }
     Ok(())
+}
+
+/// (file count, total bytes) of a directory tree, without
+/// following symlinks. Used to verify a migration copy before
+/// the legacy folder is deleted.
+fn dir_tree_stats(root: &Path) -> Option<(u64, u64)> {
+    fn walk(dir: &Path, depth: usize, acc: &mut (u64, u64)) -> Option<()> {
+        if depth > 32 {
+            return None;
+        }
+        for e in std::fs::read_dir(dir).ok()? {
+            let e = e.ok()?;
+            let ft = e.file_type().ok()?;
+            if ft.is_dir() {
+                walk(&e.path(), depth + 1, acc)?;
+            } else if ft.is_file() {
+                acc.0 += 1;
+                acc.1 = acc.1.checked_add(e.metadata().ok()?.len())?;
+            }
+            // Symlinks are recreated as links, not counted.
+        }
+        Some(())
+    }
+    let mut acc = (0u64, 0u64);
+    walk(root, 0, &mut acc)?;
+    Some(acc)
 }
 
 /// Migrate `windroid.avd` -> `droidnest.avd` in place, preserving
@@ -758,10 +1069,45 @@ pub fn migrate_legacy_avd(avd_home: &Path) -> bool {
             return false;
         }
     }
-    let moved = std::fs::rename(&old, &new).is_ok() || {
-        copy_dir_recursive(&old, &new).is_ok()
-            && new.join("userdata-qemu.img").is_file()
-            && std::fs::remove_dir_all(&old).is_ok()
+    // Capture the legacy userdata size up front so the result
+    // can be verified before anything is deleted.
+    let old_userdata_size = old
+        .join("userdata-qemu.img")
+        .metadata()
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let moved = if std::fs::rename(&old, &new).is_ok() {
+        // Rename is atomic on one filesystem; still confirm the
+        // userdata image arrived at full size.
+        new.join("userdata-qemu.img")
+            .metadata()
+            .map(|m| m.len())
+            .unwrap_or(0)
+            == old_userdata_size
+    } else {
+        // Copy fallback: verify file count, total bytes AND the
+        // userdata size match the legacy tree before deleting
+        // the old folder. A short copy leaves the legacy AVD
+        // untouched (and the partial copy is removed so a retry
+        // is not blocked by a half-written userdata image).
+        let verified = copy_dir_recursive(&old, &new).is_ok()
+            && new
+                .join("userdata-qemu.img")
+                .metadata()
+                .map(|m| m.len())
+                .unwrap_or(0)
+                == old_userdata_size
+            && dir_tree_stats(&old).is_some()
+            && dir_tree_stats(&old) == dir_tree_stats(&new);
+        if verified {
+            std::fs::remove_dir_all(&old).is_ok()
+        } else {
+            crate::applog::append(
+                "avd migration: copy verification failed (size mismatch); legacy AVD kept",
+            );
+            let _ = std::fs::remove_dir_all(&new);
+            false
+        }
     };
     if !moved {
         crate::applog::append("avd migration: windroid.avd -> droidnest.avd failed; userdata left in legacy folder");
@@ -1117,8 +1463,41 @@ fn ensure_data_partition(rt: &Runtime, avd_dir: &Path, data_mb: u32) -> Result<(
     }
 
     // First boot / zero placeholder / corrupt: build from seed.
-    let _ = std::fs::remove_file(&img);
-    let _ = std::fs::remove_file(avd_dir.join("userdata-qemu.img.qcow2"));
+    // A non-empty corrupt image is quarantined (renamed aside),
+    // never deleted — it may hold recoverable user data, and
+    // "corrupt" here only means "no ext4 superblock where we
+    // looked". If the quarantine rename fails, stop instead of
+    // destroying it.
+    if size > 0 {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let quarantine = avd_dir.join(format!("userdata-qemu.img.corrupt-{stamp}"));
+        std::fs::rename(&img, &quarantine).map_err(|e| {
+            log_fill(
+                &log_fill(&log_strings().err_write, "what", "userdata quarantine"),
+                "error",
+                &e.to_string(),
+            )
+        })?;
+        crate::applog::append(&format!(
+            "userdata image had no ext4 superblock; quarantined to {}",
+            quarantine.display()
+        ));
+        let qcow2 = avd_dir.join("userdata-qemu.img.qcow2");
+        if qcow2.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
+            let _ = std::fs::rename(
+                &qcow2,
+                avd_dir.join(format!("userdata-qemu.img.qcow2.corrupt-{stamp}")),
+            );
+        } else {
+            let _ = std::fs::remove_file(&qcow2);
+        }
+    } else {
+        let _ = std::fs::remove_file(&img);
+        let _ = std::fs::remove_file(avd_dir.join("userdata-qemu.img.qcow2"));
+    }
     std::fs::write(&img, userdata::build_empty_ext4(64, false))
         .map_err(|e| log_fill(&log_fill(&log_strings().err_write, "what", "userdata"), "error", &e.to_string()))?;
     let grow = (|| -> Result<(), String> {
@@ -1388,6 +1767,14 @@ pub fn unpack_component_zip(
             &e.to_string(),
         )
     })?;
+    // Entry/total caps before writing a single byte.
+    scan_archive_caps(&mut archive).map_err(|e| {
+        log_fill(
+            &log_fill(&log_strings().err_corrupt, "what", &zip_path.display().to_string()),
+            "error",
+            &e,
+        )
+    })?;
     let mut names: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
@@ -1433,22 +1820,37 @@ pub fn unpack_component_zip(
                 &e.to_string(),
             )
         })?;
-        let name = entry
-            .name()
-            .map(|n| n.replace('\\', "/"))
-            .unwrap_or_default();
-        let Some(rel) = name.strip_prefix(&prefix) else {
-            continue;
+        // Zip-slip guard: enclosed_name + raw-name component
+        // validation; unsafe names abort the unpack.
+        let rel = match safe_entry_rel(&entry, &prefix) {
+            Ok(Some(rel)) if !rel.as_os_str().is_empty() => rel,
+            Ok(_) => continue,
+            Err(()) => {
+                return Err(log_fill(
+                    &log_fill(&log_strings().err_corrupt, "what", &zip_path.display().to_string()),
+                    "error",
+                    "unsafe entry name",
+                ))
+            }
         };
-        if rel.is_empty() || rel.split('/').any(|part| part == "..") {
-            continue;
-        }
         // macOS AppleDouble resource-fork junk in Google zips.
-        if rel.rsplit('/').next().map(|n| n.starts_with("._")).unwrap_or(false) {
+        if rel
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with("._"))
+            .unwrap_or(false)
+        {
             continue;
         }
-        let out_path = dest.join(rel);
+        ensure_no_symlink_ancestors(dest, &rel).map_err(|e| {
+            log_fill(
+                &log_fill(&log_strings().err_corrupt, "what", &zip_path.display().to_string()),
+                "error",
+                &e,
+            )
+        })?;
+        let out_path = dest.join(&rel);
         if entry.is_dir() {
+            remove_symlink_leaf(&out_path);
             let _ = std::fs::create_dir_all(&out_path);
             continue;
         }
@@ -1468,31 +1870,21 @@ pub fn unpack_component_zip(
             {
                 use std::io::Read;
                 let mut target = String::new();
-                let _ = entry.read_to_string(&mut target);
+                let _ = entry
+                    .by_ref()
+                    .take((MAX_ZIP_NAME_BYTES + 1) as u64)
+                    .read_to_string(&mut target);
+                remove_symlink_leaf(&out_path);
                 let _ = std::fs::remove_file(&out_path);
-                if !target.is_empty() && !target.starts_with('/') {
-                    // Allow ../ only if it stays inside dest.
-                    let mut depth = rel.matches('/').count() as i32;
-                    let mut escapes = false;
-                    for part in target.split('/') {
-                        match part {
-                            ".." => {
-                                depth -= 1;
-                                if depth < 0 {
-                                    escapes = true;
-                                }
-                            }
-                            "." | "" => {}
-                            _ => depth += 1,
-                        }
-                    }
-                    if !escapes {
-                        let _ = std::os::unix::fs::symlink(&target, &out_path);
-                    }
+                // Relative targets only, resolved lexically from
+                // the link's folder they must stay inside dest.
+                if safe_symlink_target(&rel, &target) {
+                    let _ = std::os::unix::fs::symlink(&target, &out_path);
                 }
             }
             continue;
         }
+        remove_symlink_leaf(&out_path);
         let mut out = std::fs::File::create(&out_path).map_err(|e| {
             log_fill(
                 &log_fill(&log_strings().err_write, "what", &out_path.display().to_string()),
@@ -1501,7 +1893,7 @@ pub fn unpack_component_zip(
             )
         })?;
         let declared = entry.size();
-        let written = std::io::copy(&mut entry, &mut out).map_err(|e| {
+        let written = copy_capped(&mut entry, &mut out, declared).map_err(|e| {
             log_fill(
                 &log_fill(&log_strings().err_corrupt, "what", &out_path.display().to_string()),
                 "error",
@@ -1709,6 +2101,9 @@ fn zip_has_top_folder(zip_path: &Path, folder: &str) -> bool {
     let Ok(mut archive) = zip::ZipArchive::new(std::io::BufReader::new(file)) else {
         return false;
     };
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return false;
+    }
     let prefix = format!("{folder}/");
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
@@ -1755,6 +2150,16 @@ pub fn download_and_deploy(
             }
         }
     } else {
+        // Custom runtime URL: https only, no exceptions. A plain
+        // http mirror would let any network hop swap the runtime
+        // (there is no digest for a custom package to catch it).
+        crate::download::validate_https_url(custom_url.trim(), None).map_err(|e| {
+            log_fill(
+                &log_fill(&log_strings().err_failed, "what", "custom runtime URL"),
+                "error",
+                &e,
+            )
+        })?;
         vec![crate::download::RuntimePart {
             name: "runtime.zip".to_string(),
             url: custom_url.trim().to_string(),
@@ -1825,11 +2230,24 @@ pub fn download_and_deploy(
             let mut out = std::fs::File::create(&tmp_zip)
                 .map_err(|e| log_fill(&log_fill(&log_strings().err_create, "what", &tmp_zip.display().to_string()), "error", &e.to_string()))?;
             let mut joined: u64 = 0;
-            for p in &part_paths {
+            for (p, part) in part_paths.iter().zip(parts.iter()) {
                 let mut f = std::fs::File::open(p)
                     .map_err(|e| log_fill(&log_fill(&log_strings().err_open, "what", &p.display().to_string()), "error", &e.to_string()))?;
-                joined += std::io::copy(&mut f, &mut out)
+                // take() cap per part: a part that grew on disk
+                // since verification cannot inflate the join.
+                use std::io::Read;
+                let cap = if part.size > 0 {
+                    part.size
+                } else {
+                    crate::download::MAX_DOWNLOAD_BYTES
+                };
+                let n = std::io::copy(&mut std::io::Read::by_ref(&mut f).take(cap), &mut out)
                     .map_err(|e| log_fill(&log_fill(&log_strings().err_write, "what", "runtime.zip"), "error", &e.to_string()))?;
+                if part.size > 0 && n != part.size {
+                    let _ = std::fs::remove_file(&tmp_zip);
+                    return Err(log_strings().err_size_mismatch);
+                }
+                joined += n;
             }
             use std::io::Write;
             out.flush().ok();
@@ -1863,6 +2281,8 @@ pub fn verify_archive(zip_path: &Path) -> Result<(), String> {
         .map_err(|e| log_fill(&log_fill(&log_strings().err_open, "what", &zip_path.display().to_string()), "error", &e.to_string()))?;
     let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))
         .map_err(|e| log_fill(&log_fill(&log_strings().err_corrupt, "what", "runtime.zip"), "error", &e.to_string()))?;
+    scan_archive_caps(&mut archive)
+        .map_err(|e| log_fill(&log_fill(&log_strings().err_corrupt, "what", "runtime.zip"), "error", &e))?;
     let mut names = Vec::new();
     for i in 0..archive.len() {
         let entry = archive
@@ -1958,6 +2378,42 @@ mod verify_tests {
         let tiny = dir.join("tiny.img");
         std::fs::write(&tiny, b"nope").unwrap();
         assert!(verify_ext4_image(&tiny).is_err());
+    }
+
+    #[test]
+    fn safe_components_and_symlink_targets() {
+        assert!(safe_component("emulator.exe"));
+        assert!(safe_component("lib64"));
+        for bad in ["..", ".", "", "C:", "file:stream", "trailing.", "trailing ", "CON", "nul.txt", "a/b", "a\\b"] {
+            assert!(!safe_component(bad), "{bad:?}");
+        }
+        let rel = Path::new("emulator/lib64/libfoo.so");
+        assert!(safe_symlink_target(rel, "libfoo.so.1"));
+        assert!(safe_symlink_target(rel, "../lib/libfoo.so.1"));
+        assert!(!safe_symlink_target(rel, "../../../etc/passwd"));
+        assert!(!safe_symlink_target(rel, "/etc/passwd"));
+        assert!(!safe_symlink_target(rel, "C:/windows/win.ini"));
+        assert!(!safe_symlink_target(Path::new("adb"), "../outside"));
+    }
+
+    #[test]
+    fn expand_cap_aborts() {
+        // gzip of 1 MiB zeros with a 1 KiB cap must abort.
+        let dir = std::env::temp_dir().join("droidnest-expand-cap-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("system.img.gz");
+        {
+            use std::io::Write;
+            let f = std::fs::File::create(&src).unwrap();
+            let mut gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            gz.write_all(&vec![0u8; 1024 * 1024]).unwrap();
+            gz.finish().unwrap();
+        }
+        let dst = dir.join("system.img.part");
+        assert!(expand_one_capped(&src, &dst, 1024).is_err());
+        assert!(dst.metadata().map(|m| m.len()).unwrap_or(0) <= 1024);
+        assert!(expand_one_capped(&src, &dst, 2 * 1024 * 1024).is_ok());
+        assert_eq!(dst.metadata().unwrap().len(), 1024 * 1024);
     }
 
     #[test]

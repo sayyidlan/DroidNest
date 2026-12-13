@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build + package DroidNest for Linux x86_64.
-# Output: dist/DroidNest-v1.0.0-linux-x86_64.tar.gz
+# Output: dist/DroidNest-v1.1.0-linux-x86_64.tar.gz
 # Runtime deps: glibc, OpenSSL 3, libGL/EGL, libX11/libwayland,
 # libxkbcommon + libxkbcommon-x11 (desktop), KVM (/dev/kvm) for the
 # Android emulator. The Android runtime itself is downloaded
@@ -25,6 +25,6 @@ if [ -f assets/logo.png ]; then cp assets/logo.png "$STAGE/"; else python3 -c "i
 cp packaging/linux/droidnest.desktop "$STAGE/"
 cp packaging/linux/install.sh "$STAGE/"
 chmod +x "$STAGE/install.sh"
-tar -czf dist/DroidNest-v1.0.0-linux-x86_64.tar.gz -C dist DroidNest-linux-x86_64
-sha256sum dist/DroidNest-v1.0.0-linux-x86_64.tar.gz
-ls -lh dist/DroidNest-v1.0.0-linux-x86_64.tar.gz
+tar -czf dist/DroidNest-v1.1.0-linux-x86_64.tar.gz -C dist DroidNest-linux-x86_64
+sha256sum dist/DroidNest-v1.1.0-linux-x86_64.tar.gz
+ls -lh dist/DroidNest-v1.1.0-linux-x86_64.tar.gz

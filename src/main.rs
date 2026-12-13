@@ -42,7 +42,7 @@ use runtime::Runtime;
 use i18n::{LabStrings, Lang, Strings};
 use settings::{Settings, GPU_MODES, RESOLUTIONS};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
@@ -291,6 +291,14 @@ enum Msg {
     SyncStatus(String),
     BackupDone(Result<PathBuf, String>),
     RecordDone(Result<PathBuf, String>),
+    /// Clash detect finished (Lab proxy row).
+    ProxyDetected(Option<u16>),
+    /// Gamepad detect finished (Lab gamepad row).
+    Gamepads(Vec<String>),
+    /// Location apply finished (Lab location row).
+    GeoDone(Result<(), String>),
+    /// Screen-record start finished (Lab record row).
+    RecordStarted(Result<(), String>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -364,8 +372,18 @@ struct App {
     /// Magisk patch thread running.
     magisk_busy: bool,
     /// Shared-folder sync loop stop flag + running marker.
+    /// Fresh Arc every start + generation counter: a stopped
+    /// loop can never be resurrected by resetting a shared flag,
+    /// and a stale loop exits on generation mismatch.
     shared_stop: Arc<AtomicBool>,
+    shared_gen: Arc<AtomicU64>,
     shared_running: bool,
+    /// One shared-sync round at a time (loop vs manual button).
+    shared_round: Arc<AtomicBool>,
+    manual_sync_busy: bool,
+    /// First-boot Lawnchair install thread in flight; close/stop
+    /// during it must stop the emulator, not wait forever.
+    lawnchair_installing: bool,
     /// Support strings (update + feedback) in current language.
     st: support::SupportStrings,
     update_info: Option<support::UpdateInfo>,
@@ -376,6 +394,7 @@ struct App {
     feedback_busy: bool,
     yt: sync::SyncStrings,
     sync_stop: Arc<AtomicBool>,
+    sync_gen: Arc<AtomicU64>,
     sync_running: bool,
     notifs: Vec<sync::Notif>,
     notif_dismissed: bool,
@@ -386,6 +405,7 @@ struct App {
     gamepad_status: Option<String>,
     geo_status: Option<String>,
     recording: bool,
+    record_busy: bool,
     record_status: Option<String>,
 }
 
@@ -447,7 +467,11 @@ impl App {
             lt,
             magisk_busy: false,
             shared_stop: Arc::new(AtomicBool::new(true)),
+            shared_gen: Arc::new(AtomicU64::new(0)),
             shared_running: false,
+            shared_round: Arc::new(AtomicBool::new(false)),
+            manual_sync_busy: false,
+            lawnchair_installing: false,
             st,
             update_info: None,
             update_checking: false,
@@ -457,6 +481,7 @@ impl App {
             feedback_busy: false,
             yt,
             sync_stop: Arc::new(AtomicBool::new(true)),
+            sync_gen: Arc::new(AtomicU64::new(0)),
             sync_running: false,
             notifs: Vec::new(),
             notif_dismissed: false,
@@ -467,6 +492,7 @@ impl App {
             gamepad_status: None,
             geo_status: None,
             recording: false,
+            record_busy: false,
             record_status: None,
         };
         // Cached app list: tiles show while Android is stopped
@@ -824,11 +850,10 @@ impl App {
             return;
         };
         self.status = Status::Stopping;
-        self.shared_stop.store(true, Ordering::SeqCst);
-        self.shared_running = false;
-        self.sync_stop.store(true, Ordering::SeqCst);
-        self.sync_running = false;
+        self.stop_shared_loop();
+        self.stop_sync_loop();
         self.recording = false;
+        self.record_busy = false;
         // Keep the app list: tiles stay visible while stopped
         // (cached on disk too), clicking one boots + launches.
         let tx = self.tx.clone();
@@ -1054,6 +1079,18 @@ impl App {
         }
     }
 
+    fn stop_shared_loop(&mut self) {
+        self.shared_gen.fetch_add(1, Ordering::SeqCst);
+        self.shared_stop.store(true, Ordering::SeqCst);
+        self.shared_running = false;
+    }
+
+    fn stop_sync_loop(&mut self) {
+        self.sync_gen.fetch_add(1, Ordering::SeqCst);
+        self.sync_stop.store(true, Ordering::SeqCst);
+        self.sync_running = false;
+    }
+
     /// Shared-folder background sync: one round now, then every
     /// 8s while Android runs and the Lab switch stays on. Logs
     /// only when files actually moved (or first error).
@@ -1065,8 +1102,14 @@ impl App {
             return;
         };
         self.shared_running = true;
-        self.shared_stop.store(false, Ordering::SeqCst);
-        let stop = self.shared_stop.clone();
+        // Fresh flag + new generation: any previous loop holds
+        // the old Arc (still true) and an old generation, so it
+        // exits instead of reviving alongside this one.
+        let stop = Arc::new(AtomicBool::new(false));
+        self.shared_stop = stop.clone();
+        let gen = self.shared_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_counter = self.shared_gen.clone();
+        let round = self.shared_round.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         let line = self.fill(
@@ -1076,12 +1119,29 @@ impl App {
         );
         self.push_log(line);
         std::thread::spawn(move || {
+            let alive = |stop: &AtomicBool| {
+                !stop.load(Ordering::SeqCst)
+                    && gen_counter.load(Ordering::SeqCst) == gen
+            };
             let mut error_logged = false;
-            loop {
-                if stop.load(Ordering::SeqCst) {
+            while alive(&stop) {
+                // Manual sync in flight: skip this round rather
+                // than run two syncs over the same folders.
+                if round.swap(true, Ordering::SeqCst) {
+                    for _ in 0..16 {
+                        if !alive(&stop) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                    continue;
+                }
+                let result = lab::shared_sync_once(&rt);
+                round.store(false, Ordering::SeqCst);
+                if !alive(&stop) {
                     break;
                 }
-                match lab::shared_sync_once(&rt) {
+                match result {
                     Ok((up, down)) => {
                         error_logged = false;
                         if up + down > 0 {
@@ -1098,7 +1158,7 @@ impl App {
                     }
                 }
                 for _ in 0..16 {
-                    if stop.load(Ordering::SeqCst) {
+                    if !alive(&stop) {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1108,6 +1168,13 @@ impl App {
     }
 
     /// Clipboard + notification polling while Android runs.
+    /// Clipboard: first successful read on each side is a
+    /// baseline (never pushed to the other side), transfers are
+    /// capped, and last-seen only advances on a successful set
+    /// so a failed push is retried instead of silently dropped.
+    /// Notifications: baseline is taken only after a successful
+    /// fetch, and the seen-set is pruned to what is still
+    /// present (plus a hard cap) so it can't grow forever.
     fn start_sync_loop(&mut self) {
         if self.sync_running || self.status != Status::Ready {
             return;
@@ -1117,62 +1184,98 @@ impl App {
         }
         let Some(rt) = self.runtime.clone() else { return };
         self.sync_running = true;
-        self.sync_stop.store(false, Ordering::SeqCst);
-        let stop = self.sync_stop.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.sync_stop = stop.clone();
+        let gen = self.sync_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_counter = self.sync_gen.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         let (clip_on, notif_on) = (self.settings.clipboard_sync, self.settings.notifications);
         std::thread::spawn(move || {
+            const CLIP_CAP: usize = 64 * 1024;
+            let alive = |stop: &AtomicBool| {
+                !stop.load(Ordering::SeqCst)
+                    && gen_counter.load(Ordering::SeqCst) == gen
+            };
             let mut last_host = String::new();
             let mut last_android = String::new();
+            let mut host_baseline = false;
+            let mut android_baseline = false;
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut baseline = true;
+            let mut notif_baseline = false;
             let mut tick = 0u64;
-            loop {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
+            while alive(&stop) {
                 if clip_on {
                     if let Some(host) = sync::host_clipboard_get() {
                         let host = host.trim_end_matches(['\r', '\n']).to_string();
-                        if !host.is_empty() && host != last_host && host != last_android {
-                            if sync::android_clipboard_set(&rt, &host) {
-                                last_android = host.clone();
-                            }
+                        if !host_baseline {
+                            host_baseline = true;
                             last_host = host;
+                        } else if !host.is_empty() && host != last_host && host != last_android {
+                            if host.len() > CLIP_CAP {
+                                // Oversize: mark seen, never push
+                                // a huge payload through adb shell.
+                                last_host = host;
+                            } else if sync::android_clipboard_set(&rt, &host) {
+                                last_android = host.clone();
+                                last_host = host;
+                            }
+                            // Set failed: advance nothing, retry
+                            // next tick.
                         }
                     }
                     if let Some(android) = sync::android_clipboard_get(&rt) {
-                        if android != last_android && android != last_host {
-                            if sync::host_clipboard_set(&android) {
-                                last_host = android.clone();
-                            }
+                        if !android_baseline {
+                            android_baseline = true;
                             last_android = android;
+                        } else if android != last_android && android != last_host {
+                            if android.len() > CLIP_CAP {
+                                last_android = android;
+                            } else if sync::host_clipboard_set(&android) {
+                                last_host = android.clone();
+                                last_android = android;
+                            }
                         }
                     }
                 }
                 if notif_on && tick % 5 == 0 {
-                    let current = sync::fetch_notifications(&rt);
-                    let mut fresh = Vec::new();
-                    for n in current {
-                        let id = format!("{}|{}|{}", n.key, n.title, n.text);
-                        if seen.insert(id) && !baseline {
-                            fresh.push(n);
+                    // Success-distinguished fetch: a failed adb
+                    // call must not consume the baseline (every
+                    // existing notification would then fire as
+                    // "new" on the first successful poll) nor
+                    // prune the seen-set.
+                    if let Ok(dump) = Adb::new(&rt).notifications_dump() {
+                        let current = sync::parse_notifications(&dump);
+                        let mut current_ids: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
+                        let mut fresh = Vec::new();
+                        for n in current {
+                            let id = format!("{}|{}|{}", n.key, n.title, n.text);
+                            current_ids.insert(id.clone());
+                            if seen.insert(id) && notif_baseline {
+                                fresh.push(n);
+                            }
                         }
-                    }
-                    baseline = false;
-                    if !fresh.is_empty() {
-                        for n in &fresh {
-                            let title = if n.title.is_empty() { n.package.clone() } else { n.title.clone() };
-                            sync::host_notify(&title, &n.text);
+                        notif_baseline = true;
+                        // Prune dismissed notifications; hard cap
+                        // as a backstop.
+                        seen.retain(|id| current_ids.contains(id));
+                        if seen.len() > 500 {
+                            seen = current_ids;
                         }
-                        let _ = tx.send(Msg::Notifs(fresh));
-                        ctx.request_repaint();
+                        if !fresh.is_empty() && alive(&stop) {
+                            for n in &fresh {
+                                let title = if n.title.is_empty() { n.package.clone() } else { n.title.clone() };
+                                sync::host_notify(&title, &n.text);
+                            }
+                            let _ = tx.send(Msg::Notifs(fresh));
+                            ctx.request_repaint();
+                        }
                     }
                 }
                 tick += 1;
                 for _ in 0..4 {
-                    if stop.load(Ordering::SeqCst) {
+                    if !alive(&stop) {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1182,24 +1285,13 @@ impl App {
     }
 
     fn restart_sync_loop(&mut self) {
-        self.sync_stop.store(true, Ordering::SeqCst);
-        self.sync_running = false;
-        // Give the old loop a moment to see the stop flag; the new
-        // loop uses a fresh flag via start_sync_loop reset below.
-        let stop = self.sync_stop.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(600));
-            stop.store(false, Ordering::SeqCst);
-        });
+        // Fresh Arc + generation in start_sync_loop makes an
+        // immediate restart safe: the old loop's flag stays true
+        // and its generation is stale, so no overlap window and
+        // no delayed wakeup hack.
+        self.stop_sync_loop();
         if self.status == Status::Ready {
-            // Delay start so old/new loops don't overlap.
-            let tx = self.tx.clone();
-            let ctx = self.ctx.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(700));
-                let _ = tx.send(Msg::SyncStatus(String::new()));
-                ctx.request_repaint();
-            });
+            self.start_sync_loop();
         }
     }
 
@@ -1282,6 +1374,7 @@ impl App {
                         && !self.settings.lawnchair_done
                     {
                         self.push_log(i18n::log_strings().android_started_lawnchair);
+                        self.lawnchair_installing = true;
                         if let Some(rt) = self.runtime.clone() {
                             let tx = self.tx.clone();
                             let ctx2 = ctx.clone();
@@ -1295,6 +1388,7 @@ impl App {
                                 ctx2.request_repaint();
                             });
                         } else {
+                            self.lawnchair_installing = false;
                             self.present_ready(ctx);
                         }
                     } else {
@@ -1366,13 +1460,39 @@ impl App {
                     self.push_log(line);
                 }
                 Msg::LawnchairReady => {
-                    self.settings.lawnchair_done = true;
-                    self.settings.save();
-                    // Closed/stopped while Lawnchair was installing:
-                    // don't resurrect Ready over a stopping runtime.
-                    if !self.cleaning && self.running.is_some() {
+                    self.lawnchair_installing = false;
+                    if self.cleaning {
+                        // Closed while Lawnchair was installing:
+                        // don't mark done (install may have been
+                        // interrupted; retry next boot), don't
+                        // resurrect Ready. If the close path hasn't
+                        // already taken the emulator, stop it now
+                        // and let the close through.
+                        if let (Some(rt), Some(mut running)) =
+                            (self.runtime.clone(), self.running.take())
+                        {
+                            self.status = Status::Stopping;
+                            self.stop_shared_loop();
+                            self.stop_sync_loop();
+                            let tx = self.tx.clone();
+                            let ctx2 = ctx.clone();
+                            std::thread::spawn(move || {
+                                emulator::stop(&rt, &mut running);
+                                let _ = tx.send(Msg::Cleaned);
+                                ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+                                ctx2.request_repaint();
+                            });
+                        }
+                    } else if self.running.is_some()
+                        && self.status != Status::Stopping
+                        && self.status != Status::Stopped
+                    {
+                        self.settings.lawnchair_done = true;
+                        self.settings.save();
                         self.present_ready(ctx);
                     }
+                    // Stopped via stop_runtime during install:
+                    // leave lawnchair_done unset for next boot.
                 }
                 Msg::Action(Ok(line), was_install) => {
                     self.busy_action = false;
@@ -1391,7 +1511,11 @@ impl App {
                         self.push_log(e);
                     }
                 }
-                Msg::SharedSynced(result, manual) => match result {
+                Msg::SharedSynced(result, manual) => {
+                    if manual {
+                        self.manual_sync_busy = false;
+                    }
+                    match result {
                     Ok((up, down)) => {
                         if manual || up + down > 0 {
                             let line = self.fill(
@@ -1408,7 +1532,8 @@ impl App {
                             self.fill(&self.lt.log_shared_failed.clone(), "error", &e);
                         self.push_log(line);
                     }
-                },
+                    }
+                }
                 Msg::UpdateChecked(result, manual) => {
                     self.update_checking = false;
                     match result {
@@ -1480,11 +1605,20 @@ impl App {
                         Ok(path) => self.fill(&self.yt.backup_done.clone(), "path", &path.display().to_string()),
                         Err(e) => self.fill(&self.yt.backup_failed.clone(), "error", &e),
                     });
-                    // Import may have replaced settings.
+                    // Import may have replaced settings (incl.
+                    // language): refresh every string bundle.
                     self.settings = Settings::load();
+                    let lang = Lang::from_code(&self.settings.language);
+                    self.lang = lang;
+                    i18n::set_log_language(lang);
+                    self.t = i18n::strings(lang);
+                    self.lt = i18n::lab_strings(lang);
+                    self.st = support::strings(lang);
+                    self.yt = sync::strings(lang);
                 }
                 Msg::RecordDone(result) => {
                     self.recording = false;
+                    self.record_busy = false;
                     self.record_status = Some(match result {
                         Ok(path) => {
                             if let Some(dir) = path.parent() {
@@ -1494,6 +1628,61 @@ impl App {
                         }
                         Err(e) => self.fill(&self.yt.record_failed.clone(), "error", &e),
                     });
+                }
+                Msg::ProxyDetected(found) => match found {
+                    Some(port) => {
+                        self.settings.proxy_host = "127.0.0.1".to_string();
+                        self.settings.proxy_port = port;
+                        self.settings.proxy_enabled = true;
+                        self.settings.save();
+                        let line = self.fill(
+                            &self.yt.proxy_found.clone(),
+                            "port",
+                            &port.to_string(),
+                        );
+                        self.proxy_status = Some(line.clone());
+                        self.push_log(line);
+                        if self.status == Status::Ready {
+                            self.apply_proxy_now();
+                        }
+                    }
+                    None => {
+                        self.proxy_status = Some(self.yt.proxy_none.clone());
+                    }
+                },
+                Msg::Gamepads(names) => {
+                    self.gamepad_status = Some(if names.is_empty() {
+                        self.yt.gamepad_none.clone()
+                    } else {
+                        self.fill(
+                            &self.yt.gamepad_found.clone(),
+                            "name",
+                            &names.join(", "),
+                        )
+                    });
+                }
+                Msg::GeoDone(result) => {
+                    self.geo_status = Some(match result {
+                        Ok(()) => self.yt.location_applied.clone(),
+                        Err(e) => {
+                            self.fill(&self.yt.sync_failed.clone(), "error", &e)
+                        }
+                    });
+                }
+                Msg::RecordStarted(result) => {
+                    self.record_busy = false;
+                    match result {
+                        Ok(()) => {
+                            self.recording = true;
+                            self.record_status = Some(self.yt.recording.clone());
+                        }
+                        Err(e) => {
+                            self.recording = false;
+                            self.record_status = Some(
+                                self.fill(&self.yt.record_failed.clone(), "error", &e),
+                            );
+                        }
+                    }
                 }
                 Msg::Cleaned => {
                     self.cleaning = false;
@@ -1523,6 +1712,33 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;
         }
+        if self.lawnchair_installing && self.running.is_some() {
+            // Close during first-boot Lawnchair install: stop the
+            // emulator now instead of waiting on the install
+            // thread (its adb calls fail as the emulator dies;
+            // LawnchairReady then leaves lawnchair_done unset).
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.cleaning = true;
+            self.cancel_start.store(true, Ordering::SeqCst);
+            self.stop_shared_loop();
+            self.stop_sync_loop();
+            self.status = Status::Stopping;
+            let line = self.t.log_cleaning.clone();
+            self.push_log(line);
+            if let (Some(rt), Some(mut running)) =
+                (self.runtime.clone(), self.running.take())
+            {
+                let tx = self.tx.clone();
+                let ctx2 = ctx.clone();
+                std::thread::spawn(move || {
+                    emulator::stop(&rt, &mut running);
+                    let _ = tx.send(Msg::Cleaned);
+                    ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx2.request_repaint();
+                });
+            }
+            return;
+        }
         if matches!(self.status, Status::Starting | Status::Stopping) {
             // A start/stop thread owns the emulator right now, so there
             // is no handle to kill here. Cancel the boot, hold the
@@ -1541,6 +1757,8 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         self.cleaning = true;
         self.status = Status::Stopping;
+        self.stop_shared_loop();
+        self.stop_sync_loop();
         if let (Some(rt), Some(mut running)) = (self.runtime.clone(), self.running.take()) {
             let tx = self.tx.clone();
             let ctx2 = ctx.clone();
@@ -2214,8 +2432,17 @@ impl App {
                     }
                 }
                 Status::Starting => {
-                    let label = self.t.status_starting.clone();
-                    ui.add_enabled(false, egui::Button::new(label));
+                    if self.lawnchair_installing && self.running.is_some() {
+                        // Emulator is up, Lawnchair installing:
+                        // stopping must be possible right now.
+                        let label = self.t.stop.clone();
+                        if soft_button(ui, &pal, &label).clicked() {
+                            self.stop_runtime();
+                        }
+                    } else {
+                        let label = self.t.status_starting.clone();
+                        ui.add_enabled(false, egui::Button::new(label));
+                    }
                 }
                 Status::Stopping => {
                     let label = self.t.status_stopping.clone();
@@ -2476,6 +2703,15 @@ impl App {
         let mut lab_google_changed = false;
         let mut lab_shared_changed = false;
         let mut lab_quality_changed = false;
+        let mut lab_sync_changed = false;
+        let mut lab_proxy_detect = false;
+        let mut lab_proxy_apply = false;
+        let mut lab_proxy_off = false;
+        let mut lab_backup_pick: Option<BackupKind> = None;
+        let mut lab_backup_confirm = false;
+        let mut lab_gamepad_detect = false;
+        let mut lab_geo_apply = false;
+        let mut lab_record_toggle = false;
         let mut support_check = false;
         let mut support_download = false;
         let mut support_feedback = false;
@@ -2747,20 +2983,25 @@ impl App {
                                 .update_status
                                 .clone()
                                 .unwrap_or_else(|| format!("v{}", support::CURRENT_VERSION));
-                            setting_row(ui, &pal, &status_text, None, rtl, |ui| {
-                                if self.update_info.is_some() {
-                                    let btn = self.st.download_update.clone();
+                            if self.update_info.is_some() {
+                                let btn = self.st.download_update.clone();
+                                setting_row(ui, &pal, &btn, None, rtl, |ui| {
                                     if accent_button(ui, &pal, &btn).clicked() {
                                         support_download = true;
                                     }
-                                }
+                                });
+                            }
+                            setting_row(ui, &pal, &status_text, None, rtl, |ui| {
                                 let btn = if self.update_checking {
                                     self.st.checking.clone()
                                 } else {
                                     self.st.check_update.clone()
                                 };
                                 if ui
-                                    .add_enabled(!self.update_checking, egui::Button::new(btn))
+                                    .add_enabled_ui(!self.update_checking, |ui| {
+                                        soft_button(ui, &pal, &btn)
+                                    })
+                                    .inner
                                     .clicked()
                                 {
                                     support_check = true;
@@ -2772,13 +3013,18 @@ impl App {
                             setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
                                 let btn = self.st.feedback_btn.clone();
                                 if ui
-                                    .add_enabled(!self.feedback_busy, egui::Button::new(btn))
+                                    .add_enabled_ui(!self.feedback_busy, |ui| {
+                                        soft_button(ui, &pal, &btn)
+                                    })
+                                    .inner
                                     .clicked()
                                 {
                                     support_feedback = true;
                                 }
-                                let btn = self.st.copy_diag.clone();
-                                if soft_button(ui, &pal, &btn).clicked() {
+                            });
+                            let label = self.st.copy_diag.clone();
+                            setting_row(ui, &pal, &label, None, rtl, |ui| {
+                                if soft_button(ui, &pal, &label).clicked() {
                                     support_copy = true;
                                 }
                             });
@@ -3001,7 +3247,7 @@ impl App {
                                 let enabled = !self.magisk_busy
                                     && self.status == Status::Ready;
                                 if ui
-                                    .add_enabled(enabled, egui::Button::new(btn))
+                                    .add_enabled_ui(enabled, |ui| soft_button(ui, &pal, &btn)).inner
                                     .clicked()
                                 {
                                     lab_patch = true;
@@ -3022,10 +3268,16 @@ impl App {
                                 if soft_button(ui, &pal, &open_btn).clicked() {
                                     lab_open_shared = true;
                                 }
-                                let sync_btn = self.lt.shared_sync_btn.clone();
-                                let enabled = self.status == Status::Ready;
+                            });
+                            let sync_btn = self.lt.shared_sync_btn.clone();
+                            setting_row(ui, &pal, &sync_btn, None, rtl, |ui| {
+                                let enabled = self.status == Status::Ready
+                                    && !self.manual_sync_busy;
                                 if ui
-                                    .add_enabled(enabled, egui::Button::new(sync_btn))
+                                    .add_enabled_ui(enabled, |ui| {
+                                        soft_button(ui, &pal, &sync_btn)
+                                    })
+                                    .inner
                                     .clicked()
                                 {
                                     lab_sync_now = true;
@@ -3133,6 +3385,257 @@ impl App {
                                     }
                                 }
                             });
+                            // Clipboard sync (live: restart loop)
+                            let label = self.yt.clipboard.clone();
+                            let desc = self.yt.clipboard_desc.clone();
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                if toggle_switch(ui, &pal, &mut self.settings.clipboard_sync, rtl).changed() {
+                                    changed = true;
+                                    lab_sync_changed = true;
+                                }
+                            });
+                            // Notifications (live: restart loop)
+                            let label = self.yt.notifications.clone();
+                            let desc = self.yt.notifications_desc.clone();
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                if toggle_switch(ui, &pal, &mut self.settings.notifications, rtl).changed() {
+                                    changed = true;
+                                    lab_sync_changed = true;
+                                }
+                            });
+                            // Backup / restore (Android stopped,
+                            // confirm before touching userdata)
+                            let label = self.yt.backup.clone();
+                            let mut desc = self.yt.backup_desc.clone();
+                            if self.status != Status::Stopped {
+                                desc = format!("{desc} {}", self.yt.backup_need_stop);
+                            }
+                            if let Some(status) = &self.backup_status {
+                                desc = format!("{desc} {status}");
+                            }
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                let enabled = self.status == Status::Stopped
+                                    && !self.backup_busy;
+                                let import_btn = self.yt.backup_import.clone();
+                                if ui
+                                    .add_enabled_ui(enabled, |ui| soft_button(ui, &pal, &import_btn))
+                                    .inner
+                                    .clicked()
+                                {
+                                    lab_backup_pick = Some(BackupKind::Import);
+                                }
+                                let export_btn = self.yt.backup_export.clone();
+                                if ui
+                                    .add_enabled_ui(enabled, |ui| soft_button(ui, &pal, &export_btn))
+                                    .inner
+                                    .clicked()
+                                {
+                                    lab_backup_pick = Some(BackupKind::Export);
+                                }
+                            });
+                            if let Some(kind) = self.backup_confirm {
+                                let label = match kind {
+                                    BackupKind::Export => self.yt.backup_confirm_export.clone(),
+                                    BackupKind::Import => self.yt.backup_confirm_import.clone(),
+                                };
+                                setting_row(ui, &pal, &label, None, rtl, |ui| {
+                                    let cancel_btn = self.yt.cancel.clone();
+                                    if soft_button(ui, &pal, &cancel_btn).clicked() {
+                                        self.backup_confirm = None;
+                                    }
+                                    let confirm_btn = self.yt.confirm.clone();
+                                    if accent_button(ui, &pal, &confirm_btn).clicked() {
+                                        lab_backup_confirm = true;
+                                    }
+                                });
+                            }
+                            // Proxy (Clash/mihomo link)
+                            let label = self.yt.proxy.clone();
+                            let mut desc = self.yt.proxy_desc.clone();
+                            if let Some(status) = &self.proxy_status {
+                                desc = format!("{desc} {status}");
+                            }
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                if toggle_switch(ui, &pal, &mut self.settings.proxy_enabled, rtl).changed() {
+                                    changed = true;
+                                    if self.settings.proxy_enabled {
+                                        lab_proxy_apply = true;
+                                    } else {
+                                        lab_proxy_off = true;
+                                    }
+                                }
+                            });
+                            let label = "Host:port".to_string();
+                            let desc = format!(
+                                "{}:{}",
+                                self.settings.proxy_host, self.settings.proxy_port
+                            );
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.settings.proxy_port)
+                                            .range(1..=65535),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.settings.proxy_host)
+                                        .hint_text("127.0.0.1")
+                                        .margin(egui::Margin::symmetric(12, 8))
+                                        .desired_width(150.0_f32.min(ui.available_width())),
+                                );
+                                if resp.changed() {
+                                    changed = true;
+                                }
+                            });
+                            let label = self.yt.proxy_detect.clone();
+                            let desc = self.yt.proxy_desc.clone();
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                let off_btn = self.yt.proxy_off.clone();
+                                if soft_button(ui, &pal, &off_btn).clicked() {
+                                    lab_proxy_off = true;
+                                }
+                                let apply_btn = self.yt.proxy_apply.clone();
+                                if soft_button(ui, &pal, &apply_btn).clicked() {
+                                    lab_proxy_apply = true;
+                                }
+                                let detect_btn = self.yt.proxy_detect.clone();
+                                if soft_button(ui, &pal, &detect_btn).clicked() {
+                                    lab_proxy_detect = true;
+                                }
+                            });
+                            // Gamepad (next start) + detect
+                            let label = self.yt.gamepad.clone();
+                            let mut desc = format!("{} {}", self.yt.gamepad_desc, note);
+                            if let Some(status) = &self.gamepad_status {
+                                desc = format!("{desc} {status}");
+                            }
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                if toggle_switch(ui, &pal, &mut self.settings.gamepad, rtl).changed() {
+                                    changed = true;
+                                }
+                            });
+                            let label = self
+                                .gamepad_status
+                                .clone()
+                                .unwrap_or_else(|| self.yt.gamepad_none.clone());
+                            setting_row(ui, &pal, &label, None, rtl, |ui| {
+                                if soft_button(ui, &pal, "Detect").clicked() {
+                                    lab_gamepad_detect = true;
+                                }
+                            });
+                            // Location simulation (geo fix)
+                            let label = self.yt.location.clone();
+                            let mut desc = self.yt.location_desc.clone();
+                            if let Some(status) = &self.geo_status {
+                                desc = format!("{desc} {status}");
+                            }
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                let enabled = self.status == Status::Ready;
+                                let apply_btn = self.yt.location_apply.clone();
+                                if ui
+                                    .add_enabled_ui(enabled, |ui| soft_button(ui, &pal, &apply_btn))
+                                    .inner
+                                    .clicked()
+                                {
+                                    lab_geo_apply = true;
+                                }
+                            });
+                            let label = "Lat / Lon".to_string();
+                            let desc = format!(
+                                "{:.4}, {:.4}",
+                                self.settings.geo_lat, self.settings.geo_lon
+                            );
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.settings.geo_lon)
+                                            .range(-180.0..=180.0)
+                                            .speed(0.01)
+                                            .max_decimals(4),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.settings.geo_lat)
+                                            .range(-90.0..=90.0)
+                                            .speed(0.01)
+                                            .max_decimals(4),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+                            let label = self.yt.location.clone();
+                            let desc = self.yt.location_desc.clone();
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                let options: Vec<String> = sync::LOCATION_PRESETS
+                                    .iter()
+                                    .map(|(name, _, _)| name.to_string())
+                                    .collect();
+                                let selected = sync::LOCATION_PRESETS
+                                    .iter()
+                                    .position(|(_, lat, lon)| {
+                                        (*lat - self.settings.geo_lat).abs() < 0.0001
+                                            && (*lon - self.settings.geo_lon).abs() < 0.0001
+                                    })
+                                    .unwrap_or(options.len());
+                                let current = options
+                                    .get(selected)
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "{:.4}, {:.4}",
+                                            self.settings.geo_lat, self.settings.geo_lon
+                                        )
+                                    });
+                                if let Some(i) = cds_dropdown(
+                                    ui,
+                                    &pal,
+                                    "lab-location-preset",
+                                    190.0,
+                                    &current,
+                                    &options,
+                                    selected,
+                                    rtl,
+                                ) {
+                                    let (_, lat, lon) = sync::LOCATION_PRESETS[i];
+                                    self.settings.geo_lat = lat;
+                                    self.settings.geo_lon = lon;
+                                    changed = true;
+                                }
+                            });
+                            // Screen recording
+                            let label = self.yt.record.clone();
+                            let mut desc = self.yt.record_desc.clone();
+                            if self.recording {
+                                desc = format!("{desc} {}", self.yt.recording);
+                            }
+                            if let Some(status) = &self.record_status {
+                                desc = format!("{desc} {status}");
+                            }
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                let enabled = self.status == Status::Ready
+                                    && !self.record_busy;
+                                let btn = if self.recording {
+                                    self.yt.record_stop.clone()
+                                } else {
+                                    self.yt.record_start.clone()
+                                };
+                                if ui
+                                    .add_enabled_ui(enabled, |ui| soft_button(ui, &pal, &btn))
+                                    .inner
+                                    .clicked()
+                                {
+                                    lab_record_toggle = true;
+                                }
+                            });
                         }
                     });
             });
@@ -3166,8 +3669,7 @@ impl App {
             if self.settings.shared_folder && self.status == Status::Ready {
                 self.start_shared_sync();
             } else if !self.settings.shared_folder {
-                self.shared_stop.store(true, Ordering::SeqCst);
-                self.shared_running = false;
+                self.stop_shared_loop();
             }
         }
         if lab_quality_changed && self.status == Status::Ready {
@@ -3183,15 +3685,163 @@ impl App {
             let _ = std::fs::create_dir_all(&dir);
             platform::open_folder(&dir);
         }
-        if lab_sync_now {
+        if lab_sync_changed {
+            // Clipboard/notifications toggles act now (Ready) or
+            // on next present_ready (stopped).
+            self.restart_sync_loop();
+        }
+        if lab_proxy_detect {
+            let tx = self.tx.clone();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let found = sync::detect_proxy_port();
+                let _ = tx.send(Msg::ProxyDetected(found));
+                ctx2.request_repaint();
+            });
+        }
+        if lab_proxy_apply {
+            self.settings.proxy_enabled = true;
+            changed = true;
+            if self.status == Status::Ready {
+                self.apply_proxy_now();
+            } else {
+                // Applied on next boot via present_ready.
+                self.proxy_status = Some(format!(
+                    "{}:{} {}",
+                    sync::android_proxy_host(&self.settings.proxy_host),
+                    self.settings.proxy_port,
+                    self.lt.restart_note
+                ));
+            }
+        }
+        if lab_proxy_off {
+            self.settings.proxy_enabled = false;
+            changed = true;
+            if self.status == Status::Ready {
+                if let Some(rt) = self.runtime.clone() {
+                    let tx = self.tx.clone();
+                    let ctx2 = ctx.clone();
+                    let off = self.yt.proxy_disabled.clone();
+                    let fail = self.yt.sync_failed.clone();
+                    std::thread::spawn(move || {
+                        let msg = match sync::clear_proxy(&rt) {
+                            Ok(()) => off,
+                            Err(e) => fail.replace("{error}", &e),
+                        };
+                        let _ = tx.send(Msg::SyncStatus(msg));
+                        ctx2.request_repaint();
+                    });
+                }
+            } else {
+                self.proxy_status = Some(self.yt.proxy_disabled.clone());
+            }
+        }
+        if let Some(kind) = lab_backup_pick {
+            if self.status != Status::Stopped || self.backup_busy {
+                self.backup_status = Some(self.yt.backup_need_stop.clone());
+            } else {
+                self.backup_confirm = Some(kind);
+            }
+        }
+        if lab_backup_confirm {
+            if let Some(kind) = self.backup_confirm.take() {
+                if self.status != Status::Stopped || self.backup_busy {
+                    self.backup_status = Some(self.yt.backup_need_stop.clone());
+                } else if let Some(rt) = self.runtime.clone() {
+                    let path = match kind {
+                        BackupKind::Export => rfd::FileDialog::new()
+                            .set_title(self.yt.backup_export.clone())
+                            .set_file_name("droidnest-backup.zip")
+                            .add_filter("ZIP", &["zip"])
+                            .save_file(),
+                        BackupKind::Import => rfd::FileDialog::new()
+                            .set_title(self.yt.backup_import.clone())
+                            .add_filter("ZIP", &["zip"])
+                            .pick_file(),
+                    };
+                    if let Some(path) = path {
+                        self.backup_busy = true;
+                        let tx = self.tx.clone();
+                        let ctx2 = ctx.clone();
+                        std::thread::spawn(move || {
+                            let result = match kind {
+                                BackupKind::Export => {
+                                    sync::backup_export(&rt, &path)
+                                }
+                                BackupKind::Import => {
+                                    sync::backup_import(&rt, &path)
+                                        .map(|_| path.clone())
+                                }
+                            };
+                            let _ = tx.send(Msg::BackupDone(result));
+                            ctx2.request_repaint();
+                        });
+                    }
+                }
+            }
+        }
+        if lab_gamepad_detect {
+            let tx = self.tx.clone();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let names = sync::detect_gamepads();
+                let _ = tx.send(Msg::Gamepads(names));
+                ctx2.request_repaint();
+            });
+        }
+        if lab_geo_apply {
+            let (lat, lon) = (self.settings.geo_lat, self.settings.geo_lon);
+            let tx = self.tx.clone();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let result = sync::geo_fix(lat, lon);
+                let _ = tx.send(Msg::GeoDone(result));
+                ctx2.request_repaint();
+            });
+        }
+        if lab_record_toggle {
             if let Some(rt) = self.runtime.clone() {
-                let tx = self.tx.clone();
-                let ctx2 = ctx.clone();
-                std::thread::spawn(move || {
-                    let result = lab::shared_sync_once(&rt);
-                    let _ = tx.send(Msg::SharedSynced(result, true));
-                    ctx2.request_repaint();
-                });
+                if !self.record_busy && self.status == Status::Ready {
+                    self.record_busy = true;
+                    let tx = self.tx.clone();
+                    let ctx2 = ctx.clone();
+                    if self.recording {
+                        std::thread::spawn(move || {
+                            let result = sync::record_stop_pull(&rt);
+                            let _ = tx.send(Msg::RecordDone(result));
+                            ctx2.request_repaint();
+                        });
+                    } else {
+                        std::thread::spawn(move || {
+                            let result = sync::record_start(&rt);
+                            let _ = tx.send(Msg::RecordStarted(result));
+                            ctx2.request_repaint();
+                        });
+                    }
+                }
+            }
+        }
+        if lab_sync_now {
+            // Manual-sync guard: one manual round at a time, and
+            // never overlapping the background loop's round.
+            if !self.manual_sync_busy && self.status == Status::Ready {
+                if let Some(rt) = self.runtime.clone() {
+                    self.manual_sync_busy = true;
+                    let round = self.shared_round.clone();
+                    let tx = self.tx.clone();
+                    let ctx2 = ctx.clone();
+                    std::thread::spawn(move || {
+                        let result = if round.swap(true, Ordering::SeqCst) {
+                            Err("shared sync already running".to_string())
+                        } else {
+                            let r = lab::shared_sync_once(&rt);
+                            round.store(false, Ordering::SeqCst);
+                            r
+                        };
+                        let _ = tx.send(Msg::SharedSynced(result, true));
+                        ctx2.request_repaint();
+                    });
+                }
             }
         }
         if lab_patch {
@@ -4021,7 +4671,7 @@ fn cds_button(
         .painter()
         .layout_no_wrap(text.to_string(), font.clone(), text_color);
     let size = egui::Vec2::new(
-        (galley.size().x + 36.0).max(80.0).min(ui.available_width()),
+        (galley.size().x + 36.0).max(80.0_f32.min(ui.available_width())).min(ui.available_width()),
         38.0,
     );
     let text = ellipsize(ui.painter(), text, font.clone(), size.x - 24.0);
@@ -4972,13 +5622,13 @@ fn main() -> eframe::Result<()> {
     // Headless smoke / diagnostics: no window, no display needed.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("DroidNest v1.0.0 — Android (Play Store + root) on Windows / Linux / macOS");
+        println!("DroidNest v1.1.0 — Android (Play Store + root) on Windows / Linux / macOS");
         println!("Usage: DroidNest [--help] [--version] [--check-runtime]");
         println!("  --check-runtime  report runtime discovery and exit");
         return Ok(());
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("DroidNest 1.0.0 ({}/{})", platform::os_key(), platform::host_abi());
+        println!("DroidNest 1.1.0 ({}/{})", platform::os_key(), platform::host_abi());
         return Ok(());
     }
     if args.iter().any(|a| a == "--check-runtime") {
@@ -5000,6 +5650,18 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    // Single instance: a second launch would fight over the
+    // emulator port, adb server and settings file. Headless
+    // flags above bypass the lock. Guard lives until exit.
+    let _instance_lock = match procutil::acquire_single_instance(
+        &settings::data_dir().join("droidnest.lock"),
+    ) {
+        Some(lock) => lock,
+        None => {
+            eprintln!("DroidNest is already running");
+            return Ok(());
+        }
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("DroidNest")
         // Frameless: no Windows title bar (Sayyid's accent color made
