@@ -15,6 +15,7 @@
     <a href="https://github.com/sayyidlan/WinDroid/releases">Download</a> ·
     <a href="https://discord.gg/Qmt93kEBf">Discord</a>
   </p>
+  <p><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a></p>
 </div>
 
 Android with Play Store and root — on Windows, Linux and macOS.

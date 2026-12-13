@@ -15,6 +15,7 @@
     <a href="https://github.com/sayyidlan/DroidNest/releases">下载</a> ·
     <a href="https://discord.gg/Qmt93kEBf">Discord</a>
   </p>
+  <p><a href="README.md">English</a> | <strong>简体中文</strong></p>
 </div>
 
 带 Play 商店和 root 的安卓，支持 Windows、Linux 和 macOS。
