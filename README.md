@@ -97,8 +97,11 @@ the same as Linux. Settings/Android data:
 - **Play Store by default** — Android 14 Google Play image; sign in and
   install apps normally. A Lab switch flips back to plain AOSP.
 - **Magisk root, one click** — automatic patching, reversible toggle.
-- **Lab** — Google environment switch, Magisk, shared folder, audio and
-  driver options in Settings.
+- **Lab** — Google environment switch, Magisk, shared folder, audio,
+  driver options, clipboard/notification sync, backup/restore, proxy,
+  gamepad, location simulation and screen recording in Settings.
+
+Proxy note: the Lab proxy option works with a local Clash/mihomo (or other) proxy already running on your computer — DroidNest only points Android at that local port. It does not include a proxy, nodes, or a subscription, and it is not affiliated with Clash/mihomo. You provide and run your own proxy.
 - App list with real names/icons, drag-and-drop APK install, GPU
   acceleration with automatic fallback, camera & audio, two-way shared
   folder, fullscreen (F11), Lawnchair home screen, light/dark themes
