@@ -9,7 +9,7 @@ DroidNest is written in Rust. Native code, no Electron. Starts fast, uses little
 ## Download
 
 - `DroidNest.exe` — Windows app (~10 MB; README and LICENSE are separate assets on this release)
-- `runtime.zip` — Windows Android runtime, about 1.36 GB
+- `runtime.zip` — Windows Android runtime, about 1.36 GB (unchanged since v1.0.0, so it stays on the v1.0.0 release; the app and one-line installer fetch it from there automatically)
 - `DroidNest-v1.1.0-linux-x86_64.tar.gz` — Linux x86_64 app (runtime downloads on first launch)
 - `DroidNest_1.1.0_amd64.deb` — Linux Debian/Ubuntu package
 - `DroidNest-1.1.0-x86_64.AppImage` — Linux AppImage, no install needed
@@ -64,7 +64,7 @@ DroidNest v1.1.0 — Windows、Linux、macOS 上的安卓，像 WSA，但自带 
 ### 下载
 
 - `DroidNest.exe` — Windows 软件本体（约 10 MB；说明和 LICENSE 是本发布页的单独资产）
-- `runtime.zip` — Windows 安卓资源包，约 1.36GB
+- `runtime.zip` — Windows 安卓资源包，约 1.36GB（自 v1.0.0 未变，仍放在 v1.0.0 发布页；应用和一行安装会自动从那里取）
 - `DroidNest-v1.1.0-linux-x86_64.tar.gz` — Linux x86_64 版（首次启动自动下载资源包）
 - `DroidNest_1.1.0_amd64.deb` — Linux Debian/Ubuntu 安装包
 - `DroidNest-1.1.0-x86_64.AppImage` — Linux AppImage，免安装

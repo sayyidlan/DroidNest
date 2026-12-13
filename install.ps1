@@ -8,7 +8,7 @@
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Repo = 'sayyidlan/WinDroid'
+$Repo = 'sayyidlan/DroidNest'
 $InstallDir = Join-Path $env:USERPROFILE 'DroidNest'
 
 function Write-Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
@@ -64,7 +64,14 @@ Write-Host "    Latest release: $($release.tag_name)"
 $appAsset = Get-ReleaseAsset $release.assets @('DroidNest.exe', 'DroidNest-win64.zip', 'WinDroid.exe', 'WinDroid-rust-win64.zip')
 $runtimeAsset = Get-ReleaseAsset $release.assets @('runtime.zip')
 if (-not $appAsset) { throw 'No DroidNest.exe (or WinDroid.exe) found in the latest release.' }
-if (-not $runtimeAsset) { throw 'No runtime.zip found in the latest release.' }
+if (-not $runtimeAsset) {
+    # The runtime package is unchanged since v1.0.0 and is not
+    # re-uploaded to every release; fall back to that asset.
+    Write-Step 'No runtime.zip in the latest release, using the v1.0.0 runtime package'
+    $fallback = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/tags/v1.0.0" -Headers $headers
+    $runtimeAsset = Get-ReleaseAsset $fallback.assets @('runtime.zip')
+}
+if (-not $runtimeAsset) { throw 'No runtime.zip found in the latest or v1.0.0 release.' }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Write-Step "Installing to $InstallDir"

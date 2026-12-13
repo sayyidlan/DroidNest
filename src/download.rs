@@ -449,7 +449,15 @@ pub struct RuntimePart {
 }
 
 pub const RELEASE_API: &str =
-    "https://api.github.com/repos/sayyidlan/WinDroid/releases/latest";
+    "https://api.github.com/repos/sayyidlan/DroidNest/releases/latest";
+
+/// Fallback release carrying the Windows runtime package. The
+/// v1.1.0 release ships `DroidNest.exe` without re-uploading the
+/// unchanged 1.36 GB `runtime.zip`, so when the latest release
+/// has no runtime asset the v1.0.0 asset is used instead (same
+/// size/digest verification via the API metadata).
+pub const RUNTIME_FALLBACK_API: &str =
+    "https://api.github.com/repos/sayyidlan/DroidNest/releases/tags/v1.0.0";
 
 /// Runtime package asset base name for this OS. Windows keeps the
 /// historic `runtime.zip`; Linux/macOS packages must be named
@@ -469,9 +477,9 @@ pub fn runtime_asset_base() -> &'static str {
 /// for this OS: a single zip if published, otherwise split parts
 /// in order. Sizes and SHA-256 digests come from the API, so
 /// verification uses exact expected values, never guesses.
-pub fn fetch_runtime_parts() -> Result<Vec<RuntimePart>, String> {
+fn fetch_release_body(url: &str) -> Result<String, String> {
     let mut resp = agent()
-        .get(RELEASE_API)
+        .get(url)
         .header("User-Agent", "DroidNest/1.1.0")
         .header("Accept", "application/vnd.github+json")
         .call()
@@ -483,13 +491,28 @@ pub fn fetch_runtime_parts() -> Result<Vec<RuntimePart>, String> {
             &resp.status().as_u16().to_string(),
         ));
     }
-    let body = resp
-        .body_mut()
+    resp.body_mut()
         .with_config()
         .limit(4 * 1024 * 1024)
         .read_to_string()
-        .map_err(|e| log_fill(&log_strings().err_release, "error", &e.to_string()))?;
-    parse_runtime_parts(&body)
+        .map_err(|e| log_fill(&log_strings().err_release, "error", &e.to_string()))
+}
+
+/// Only a latest release with no runtime asset at all falls
+/// back; malformed metadata/digests fail closed as before.
+fn should_fallback_to_v100(err: &str) -> bool {
+    err == log_strings().err_no_asset
+}
+
+pub fn fetch_runtime_parts() -> Result<Vec<RuntimePart>, String> {
+    let body = fetch_release_body(RELEASE_API)?;
+    match parse_runtime_parts(&body) {
+        Err(e) if should_fallback_to_v100(&e) => {
+            let fallback = fetch_release_body(RUNTIME_FALLBACK_API)?;
+            parse_runtime_parts(&fallback)
+        }
+        other => other,
+    }
 }
 
 pub fn parse_runtime_parts(json: &str) -> Result<Vec<RuntimePart>, String> {
@@ -802,6 +825,21 @@ mod tests {
         assert_eq!(parts[0].name, format!("{base}.part-00"));
         assert_eq!(parts[0].size, 300);
         assert_eq!(parts[0].sha256.as_deref(), Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"));
+    }
+
+    #[test]
+    fn runtime_fallback_only_when_latest_lacks_asset() {
+        assert!(RUNTIME_FALLBACK_API.ends_with("/releases/tags/v1.0.0"));
+        assert!(RELEASE_API.ends_with("/releases/latest"));
+        // No runtime asset in latest -> fallback allowed.
+        let none = parse_runtime_parts(r#"{"assets":[]}"#).unwrap_err();
+        assert!(should_fallback_to_v100(&none));
+        // Malformed asset (missing digest) -> no fallback.
+        let base = runtime_asset_base();
+        let bad = format!(
+            r#"{{"assets":[{{"name":"{base}","size":100,"browser_download_url":"https://github.com/x/z"}}]}}"#
+        );
+        assert!(!should_fallback_to_v100(&parse_runtime_parts(&bad).unwrap_err()));
     }
 
     #[test]

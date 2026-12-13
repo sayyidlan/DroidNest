@@ -31,7 +31,7 @@ auto-switching by time of day).
 Get it from [GitHub Releases](https://github.com/sayyidlan/DroidNest/releases)
 (tag `v1.1.0`):
 
-- Windows: [`DroidNest.exe`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest.exe) (~10 MB) + `runtime.zip` (~1.36 GB Android runtime)
+- Windows: [`DroidNest.exe`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest.exe) (~10 MB) + [`runtime.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.0.0/runtime.zip) (~1.36 GB Android runtime, unchanged since v1.0.0; the app/installer fetch it automatically)
 - Linux x86_64: [`DroidNest_1.1.0_amd64.deb`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest_1.1.0_amd64.deb) (Debian/Ubuntu) or [`DroidNest-v1.1.0-linux-x86_64.tar.gz`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest-v1.1.0-linux-x86_64.tar.gz) (any distro) or [`DroidNest-1.1.0-x86_64.AppImage`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest-1.1.0-x86_64.AppImage) (AppImage, no install)
 - macOS (Apple Silicon + Intel): [`DroidNest-1.1.0-macos-universal.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest-1.1.0-macos-universal.zip)
   (universal `.app`; arm64/x86_64 packages also on the release page)
