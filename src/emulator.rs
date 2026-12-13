@@ -16,7 +16,15 @@ use std::time::{Duration, Instant};
 /// reason instead of a bare exit status. Truncated on every spawn attempt,
 /// so the file always shows the most recent try.
 pub fn emulator_log_path() -> PathBuf {
-    crate::settings::data_dir().join("rust-emulator.log")
+    {
+        let dir = crate::settings::data_dir();
+        let new = dir.join("emulator.log");
+        let old = dir.join("emulator.log");
+        if !new.exists() && old.is_file() {
+            let _ = std::fs::rename(&old, &new);
+        }
+        new
+    }
 }
 
 /// Last few non-empty lines of the emulator log, for error messages.
@@ -40,6 +48,22 @@ fn launched_camera_path() -> PathBuf {
 fn record_launched_camera(back: &str, front: &str) {
     let _ = std::fs::create_dir_all(crate::settings::data_dir());
     let _ = std::fs::write(launched_camera_path(), format!("{back} {front}"));
+}
+
+fn launched_avd_path() -> PathBuf {
+    crate::settings::data_dir().join("avd-launched.txt")
+}
+
+fn record_launched_avd() {
+    let _ = std::fs::create_dir_all(crate::settings::data_dir());
+    let _ = std::fs::write(launched_avd_path(), AVD_NAME);
+}
+
+fn launched_avd() -> String {
+    std::fs::read_to_string(launched_avd_path())
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 fn launched_camera() -> (String, String) {
@@ -108,6 +132,11 @@ pub fn build_args(
     if !s.vulkan {
         args.push("-feature".into());
         args.push("-Vulkan".into());
+    }
+    // Gamepad passthrough (config.ini hw.gamepad mirrors this).
+    if s.gamepad {
+        args.push("-feature".into());
+        args.push("Gamepad".into());
     }
     // Lab: both audio directions off = no audio device at all.
     if !s.mic_input && !s.audio_output {
@@ -194,6 +223,7 @@ fn spawn_emulator(
     {
         let (back, front) = crate::runtime::camera_modes(rt, s);
         record_launched_camera(back, front);
+        record_launched_avd();
         crate::applog::append(&format!(
             "spawn emulator: camera_mode={} -camera-back {back} -camera-front {front} args: {}",
             s.camera_mode,
@@ -320,7 +350,25 @@ pub fn start(
                 .unwrap_or_default()
         };
         let (launched_back, launched_front) = launched_camera();
-        if cfg_val("hw.camera.back") != want_back
+        // A leftover emulator from before the rename still runs
+        // the windroid AVD (window title says so). Never adopt
+        // it: kill, migrate userdata, respawn as droidnest.
+        let legacy_running = launched_avd() != AVD_NAME
+            || runtime::legacy_avd_pending(&rt.avd_home);
+        if legacy_running {
+            log(log_fill(
+                &crate::i18n::lab_log().log_lab_applied,
+                "what",
+                "AVD renamed windroid -> droidnest, restarting Android (data preserved)",
+            ));
+            adb.emu_kill();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline && adb.device_state() == "device" {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            procutil::sweep_own_processes(&rt.root, AVD_NAME, &rt.adb_exe);
+            adb.kill_server();
+        } else if cfg_val("hw.camera.back") != want_back
             || cfg_val("hw.camera.front") != want_front
             || launched_back != want_back
             || launched_front != want_front
@@ -566,7 +614,7 @@ mod tests {
     fn args_essentials() {
         let s = Settings::default();
         let args = build_args(&s, "host", false, false, None);
-        for needle in ["-avd", "windroid", "-no-boot-anim", "-gpu", "host", "-skin", "1080x1920"] {
+        for needle in ["-avd", "droidnest", "-no-boot-anim", "-gpu", "host", "-skin", "1080x1920"] {
             assert!(args.iter().any(|a| a == needle), "missing {needle}");
         }
     }

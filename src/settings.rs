@@ -100,6 +100,27 @@ pub struct Settings {
     /// debug.hwui.renderer after boot.
     #[serde(default = "default_quality")]
     pub render_quality: usize,
+    /// Two-way clipboard sync while Android runs.
+    #[serde(default = "default_true")]
+    pub clipboard_sync: bool,
+    /// Forward Android notifications to host.
+    #[serde(default = "default_true")]
+    pub notifications: bool,
+    /// Apply proxy to Android on boot / when applied in Lab.
+    #[serde(default)]
+    pub proxy_enabled: bool,
+    #[serde(default = "default_proxy_host")]
+    pub proxy_host: String,
+    #[serde(default = "default_proxy_port")]
+    pub proxy_port: u16,
+    /// Pass host gamepads to Android (next start).
+    #[serde(default = "default_true")]
+    pub gamepad: bool,
+    /// Last simulated location.
+    #[serde(default)]
+    pub geo_lat: f64,
+    #[serde(default)]
+    pub geo_lon: f64,
 }
 
 fn default_language() -> String {
@@ -114,6 +135,8 @@ fn default_camera_mode() -> usize {
     1 // host webcam (webcam0)
 }
 
+fn default_proxy_host() -> String { "127.0.0.1".to_string() }
+fn default_proxy_port() -> u16 { 7890 }
 fn default_quality() -> usize {
     1
 }
@@ -146,6 +169,14 @@ impl Default for Settings {
             camera_default_migrated: true,
             vulkan: true,
             render_quality: 1,
+            clipboard_sync: true,
+            notifications: true,
+            proxy_enabled: false,
+            proxy_host: default_proxy_host(),
+            proxy_port: default_proxy_port(),
+            gamepad: true,
+            geo_lat: 39.9042,
+            geo_lon: 116.4074,
         }
     }
 }

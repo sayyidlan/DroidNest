@@ -838,7 +838,7 @@ pub fn ensure_avd(rt: &Runtime, s: &Settings, gpu: &str) -> Result<AvdPrepared, 
         "off".to_string()
     };
     let fingerprint = format!(
-        "avd:{}|{}|{}x{}@{}|gpu:{}|mem:{}|cores:{}|data:{}|adbkey:{}|magisk:{}|mic:{}|audio:{}|cam:{}|vulkan:{}",
+        "avd:{}|{}|{}x{}@{}|gpu:{}|mem:{}|cores:{}|data:{}|adbkey:{}|magisk:{}|mic:{}|audio:{}|cam:{}|vulkan:{}|gamepad:{}|gps:yes",
         AVD_NAME,
         image_identity(&want_img),
         w,
@@ -860,7 +860,8 @@ pub fn ensure_avd(rt: &Runtime, s: &Settings, gpu: &str) -> Result<AvdPrepared, 
             camera_modes(rt, s).0,
             camera_modes(rt, s).1
         ),
-        s.vulkan
+        s.vulkan,
+        s.gamepad
     );
     let key_file = avd_dir.join("rust-snapshot.key");
     let prev_key = std::fs::read_to_string(&key_file)
@@ -925,7 +926,8 @@ pub fn ensure_avd(rt: &Runtime, s: &Settings, gpu: &str) -> Result<AvdPrepared, 
         // emulated / off (see camera_modes).
         format!("hw.camera.back={cam_back}"),
         format!("hw.camera.front={cam_front}"),
-        "hw.gps=no".to_string(),
+        "hw.gps=yes".to_string(),
+        format!("hw.gamepad={}", if s.gamepad { "yes" } else { "no" }),
         // Orientation sensor off, or Android auto-rotates portrait content.
         "hw.sensors.orientation=no".to_string(),
     ]
