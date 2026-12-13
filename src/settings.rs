@@ -1,10 +1,10 @@
 //! Settings persistence.
 //!
 //! Two files are involved:
-//! - `%APPDATA%\windroid\settings.json` — written by the Electron version;
+//! - `%APPDATA%\DroidNest\settings.json` — written by the Electron version;
 //!   we only *read* `runtime.dir` / `runtime.avdDir` from it so an existing
 //!   install's runtime and Android data are reused as-is.
-//! - `%APPDATA%\windroid\rust-settings.json` — this Rust version's own
+//! - `%APPDATA%\DroidNest\rust-settings.json` — this Rust version's own
 //!   settings, so the two builds never fight over one file.
 
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,9 @@ pub struct Settings {
     /// Custom runtime download URL; empty = official GitHub Release.
     #[serde(default)]
     pub runtime_url: String,
+    /// Check GitHub Releases for a newer DroidNest on startup.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
     // ---- Lab （实验室） ----
     /// Shared folder two-way sync while Android runs.
     #[serde(default = "default_true")]
@@ -134,6 +137,7 @@ impl Default for Settings {
             install_lawnchair: true,
             lawnchair_done: false,
             runtime_url: String::new(),
+            auto_update: true,
             shared_folder: true,
             mic_input: true,
             audio_output: true,
@@ -198,8 +202,8 @@ impl Settings {
 }
 
 /// Per-user data dir — see platform::data_dir for the per-OS
-/// paths (Windows %APPDATA%\windroid, macOS ~/Library/Application
-/// Support/WinDroid, Linux ~/.config/windroid).
+/// paths (Windows %APPDATA%\DroidNest, macOS ~/Library/Application
+/// Support/DroidNest, Linux ~/.config/droidnest).
 pub fn data_dir() -> PathBuf {
     crate::platform::data_dir()
 }

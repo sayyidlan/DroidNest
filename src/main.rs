@@ -30,6 +30,7 @@ mod i18n;
 mod rtl;
 mod runtime;
 mod settings;
+mod support;
 mod userdata;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod winfix;
@@ -279,6 +280,10 @@ enum Msg {
     MagiskDone(Result<(), String>),
     /// One shared-folder sync round (manual = user tapped Sync).
     SharedSynced(Result<(usize, usize), String>, bool),
+    /// Update check finished (manual = user tapped Check now).
+    UpdateChecked(Result<Option<support::UpdateInfo>, String>, bool),
+    /// Feedback zip export finished.
+    FeedbackExported(Result<PathBuf, String>),
 }
 
 #[derive(Clone)]
@@ -348,6 +353,14 @@ struct App {
     /// Shared-folder sync loop stop flag + running marker.
     shared_stop: Arc<AtomicBool>,
     shared_running: bool,
+    /// Support strings (update + feedback) in current language.
+    st: support::SupportStrings,
+    update_info: Option<support::UpdateInfo>,
+    update_checking: bool,
+    update_status: Option<String>,
+    update_dismissed: bool,
+    feedback_status: Option<String>,
+    feedback_busy: bool,
 }
 
 impl App {
@@ -358,6 +371,7 @@ impl App {
         i18n::set_log_language(lang);
         let t = i18n::strings(lang);
         let lt = i18n::lab_strings(lang);
+        let st = support::strings(lang);
         runtime::set_google_env(settings.play_store);
         let theme = theme_kind(settings.theme_auto, settings.theme_dark, platform::local_hour());
         apply_theme(&cc.egui_ctx, theme);
@@ -407,6 +421,13 @@ impl App {
             magisk_busy: false,
             shared_stop: Arc::new(AtomicBool::new(true)),
             shared_running: false,
+            st,
+            update_info: None,
+            update_checking: false,
+            update_status: None,
+            update_dismissed: false,
+            feedback_status: None,
+            feedback_busy: false,
         };
         // Cached app list: tiles show while Android is stopped
         // (clicking one boots Android, then launches it). The
@@ -469,6 +490,9 @@ impl App {
         // download and never lands on Pixel Launcher first.
         if app.settings.onboarding_done {
             app.start_lawnchair_download();
+            if app.settings.auto_update {
+                app.start_update_check(false);
+            }
         }
         app
     }
@@ -502,6 +526,62 @@ impl App {
         });
     }
 
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_status = Some(self.st.checking.clone());
+        }
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = support::check_latest();
+            let _ = tx.send(Msg::UpdateChecked(result, manual));
+            ctx.request_repaint();
+        });
+    }
+
+    fn status_name(&self) -> &'static str {
+        match self.status {
+            Status::NoRuntime => "no-runtime",
+            Status::Deploying => "deploying",
+            Status::Stopped => "stopped",
+            Status::Starting => "starting",
+            Status::Ready => "ready",
+            Status::Stopping => "stopping",
+        }
+    }
+
+    fn diagnostics(&self) -> String {
+        support::diagnostics(&self.settings, self.runtime.as_ref(), self.status_name())
+    }
+
+    /// One click: export sanitized log zip, copy diagnostics,
+    /// open the folder and a prefilled GitHub issue.
+    fn start_feedback(&mut self, ctx: &egui::Context) {
+        if self.feedback_busy {
+            return;
+        }
+        self.feedback_busy = true;
+        let diag = self.diagnostics();
+        ctx.copy_text(diag.clone());
+        platform::open_url(&support::issue_url(&diag));
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let result = support::export_feedback_zip(&diag);
+            if let Ok(path) = &result {
+                if let Some(dir) = path.parent() {
+                    platform::open_folder(dir);
+                }
+            }
+            let _ = tx.send(Msg::FeedbackExported(result));
+            ctx2.request_repaint();
+        });
+    }
+
     fn pal(&self) -> Palette {
         self.theme.palette()
     }
@@ -526,6 +606,7 @@ impl App {
         i18n::set_log_language(lang);
         self.t = i18n::strings(lang);
         self.lt = i18n::lab_strings(lang);
+        self.st = support::strings(lang);
         self.settings.language = lang.code().to_string();
         self.settings.save();
         // App tiles rename immediately: display names are
@@ -1162,6 +1243,54 @@ impl App {
                         self.push_log(line);
                     }
                 },
+                Msg::UpdateChecked(result, manual) => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(Some(info)) => {
+                            let line = self.fill(
+                                &self.st.update_available.clone(),
+                                "version",
+                                &info.version.clone(),
+                            );
+                            self.update_status = Some(line.clone());
+                            self.update_dismissed = false;
+                            self.push_log(line);
+                            self.update_info = Some(info);
+                        }
+                        Ok(None) => {
+                            self.update_info = None;
+                            if manual {
+                                self.update_status = Some(self.st.up_to_date.clone());
+                            }
+                        }
+                        Err(e) => {
+                            if manual {
+                                self.update_status = Some(
+                                    self.fill(&self.st.update_failed.clone(), "error", &e),
+                                );
+                            } else {
+                                self.push_log(format!("update check: {e}"));
+                            }
+                        }
+                    }
+                }
+                Msg::FeedbackExported(result) => {
+                    self.feedback_busy = false;
+                    match result {
+                        Ok(path) => {
+                            self.feedback_status = Some(self.fill(
+                                &self.st.feedback_saved.clone(),
+                                "path",
+                                &path.display().to_string(),
+                            ));
+                        }
+                        Err(e) => {
+                            self.feedback_status = Some(
+                                self.fill(&self.st.feedback_failed.clone(), "error", &e),
+                            );
+                        }
+                    }
+                }
                 Msg::Cleaned => {
                     self.cleaning = false;
                     self.status = Status::Stopped;
@@ -1344,6 +1473,33 @@ impl eframe::App for App {
             .exact_height(40.0)
             .frame(egui::Frame::new().fill(pal.surface0))
             .show(ctx, |ui| self.title_bar_ui(ui));
+
+        if self.settings.onboarding_done && !self.update_dismissed {
+            if let Some(info) = self.update_info.clone() {
+                egui::TopBottomPanel::top("update-banner")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(pal.surface2)
+                            .inner_margin(egui::Margin::symmetric(18, 8)),
+                    )
+                    .show(ctx, |ui| {
+                        let label = self.fill(
+                            &self.st.update_available.clone(),
+                            "version",
+                            &info.version.clone(),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(label).size(13.5).color(pal.text));
+                            if accent_button(ui, &pal, &self.st.download_update.clone()).clicked() {
+                                platform::open_url(info.open_url());
+                            }
+                            if soft_button(ui, &pal, &self.st.dismiss.clone()).clicked() {
+                                self.update_dismissed = true;
+                            }
+                        });
+                    });
+            }
+        }
 
         if !self.settings.onboarding_done {
             egui::CentralPanel::default()
@@ -2092,6 +2248,10 @@ impl App {
         let mut lab_google_changed = false;
         let mut lab_shared_changed = false;
         let mut lab_quality_changed = false;
+        let mut support_check = false;
+        let mut support_download = false;
+        let mut support_feedback = false;
+        let mut support_copy = false;
         let sections = [
             self.t.sec_runtime.clone(),
             self.t.sec_performance.clone(),
@@ -2347,6 +2507,60 @@ impl App {
                                     changed = true;
                                 }
                             });
+                            // Auto-update (GitHub Releases)
+                            let label = self.st.auto_update.clone();
+                            let desc = self.st.auto_update_desc.clone();
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                if toggle_switch(ui, &pal, &mut self.settings.auto_update, rtl).changed() {
+                                    changed = true;
+                                }
+                            });
+                            let status_text = self
+                                .update_status
+                                .clone()
+                                .unwrap_or_else(|| format!("v{}", support::CURRENT_VERSION));
+                            setting_row(ui, &pal, &status_text, None, rtl, |ui| {
+                                if self.update_info.is_some() {
+                                    let btn = self.st.download_update.clone();
+                                    if accent_button(ui, &pal, &btn).clicked() {
+                                        support_download = true;
+                                    }
+                                }
+                                let btn = if self.update_checking {
+                                    self.st.checking.clone()
+                                } else {
+                                    self.st.check_update.clone()
+                                };
+                                if ui
+                                    .add_enabled(!self.update_checking, egui::Button::new(btn))
+                                    .clicked()
+                                {
+                                    support_check = true;
+                                }
+                            });
+                            // One-click feedback
+                            let label = self.st.feedback.clone();
+                            let desc = self.st.feedback_desc.clone();
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                let btn = self.st.feedback_btn.clone();
+                                if ui
+                                    .add_enabled(!self.feedback_busy, egui::Button::new(btn))
+                                    .clicked()
+                                {
+                                    support_feedback = true;
+                                }
+                                let btn = self.st.copy_diag.clone();
+                                if soft_button(ui, &pal, &btn).clicked() {
+                                    support_copy = true;
+                                }
+                            });
+                            if let Some(status) = self.feedback_status.clone() {
+                                wrap_label(
+                                    ui,
+                                    egui::RichText::new(status).size(13.0).color(pal.secondary),
+                                );
+                                ui.add_space(14.0);
+                            }
                             let label = self.t.emu_minimized.clone();
                             let desc = self.t.emu_minimized_desc.clone();
                             setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
@@ -2694,6 +2908,21 @@ impl App {
                         }
                     });
             });
+        if support_check {
+            self.start_update_check(true);
+        }
+        if support_download {
+            if let Some(info) = &self.update_info {
+                platform::open_url(info.open_url());
+            }
+        }
+        if support_feedback {
+            self.start_feedback(ctx);
+        }
+        if support_copy {
+            ctx.copy_text(self.diagnostics());
+            self.feedback_status = Some(self.st.copied.clone());
+        }
         if lab_google_changed {
             runtime::set_google_env(self.settings.play_store);
             // Re-pick the image now when Android isn't running, so
@@ -4511,6 +4740,7 @@ fn window_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result<()> {
+    support::install_crash_hook();
     // Headless smoke / diagnostics: no window, no display needed.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {

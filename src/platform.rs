@@ -74,50 +74,72 @@ pub fn home_dir() -> Option<PathBuf> {
     }
 }
 
+/// Rename `legacy` to `new` when only the legacy folder exists.
+/// Returns the folder to actually use: `new` normally, `legacy`
+/// when the rename failed (e.g. old emulator still holding files
+/// open on Windows) so data is never stranded. Both existing:
+/// new wins, legacy left untouched.
+pub fn migrate_legacy_dir(new: PathBuf, legacy: PathBuf) -> PathBuf {
+    if new.exists() || !legacy.exists() {
+        return new;
+    }
+    if std::fs::rename(&legacy, &new).is_ok() {
+        return new;
+    }
+    legacy
+}
+
 /// Per-user data dir (settings, AVD, logs, caches):
-/// - Windows: `%APPDATA%\windroid` (shared with the Electron build)
+/// - Windows: `%APPDATA%\DroidNest` (legacy `%APPDATA%\DroidNest`
+///   migrated in place on first run)
 /// - macOS: `~/Library/Application Support/DroidNest`
-/// - Linux: `$XDG_CONFIG_HOME/windroid` or `~/.config/windroid`
+/// - Linux: `$XDG_CONFIG_HOME/droidnest` or `~/.config/droidnest`
+///   (legacy `windroid` migrated the same way)
 pub fn data_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
             if !appdata.is_empty() {
-                return PathBuf::from(appdata).join("windroid");
+                let base = PathBuf::from(appdata);
+                return migrate_legacy_dir(base.join("DroidNest"), base.join("windroid"));
             }
         }
-        home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".windroid")
+        let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
+        migrate_legacy_dir(home.join(".droidnest"), home.join(".windroid"))
     }
     #[cfg(target_os = "macos")]
     {
-        home_dir()
+        let base = home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Library")
-            .join("Application Support")
-            .join("DroidNest")
+            .join("Application Support");
+        migrate_legacy_dir(base.join("DroidNest"), base.join("windroid"))
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("windroid");
+                let base = PathBuf::from(xdg);
+                return migrate_legacy_dir(base.join("droidnest"), base.join("windroid"));
             }
         }
-        home_dir()
+        let base = home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join(".config")
-            .join("windroid")
+            .join(".config");
+        migrate_legacy_dir(base.join("droidnest"), base.join("windroid"))
     }
 }
 
-/// Shared folder: `~/WinDroidShared` on every OS
-/// (`%USERPROFILE%\WinDroidShared` on Windows).
+/// Shared folder: `~/DroidNestShared` on every OS
+/// (`%USERPROFILE%\DroidNestShared` on Windows; legacy
+/// `DroidNestShared` migrated in place).
 pub fn shared_dir() -> PathBuf {
     match home_dir() {
-        Some(home) => home.join("WinDroidShared"),
-        None => data_dir().join("WinDroidShared"),
+        Some(home) => migrate_legacy_dir(
+            home.join("DroidNestShared"),
+            home.join("DroidNestShared"),
+        ),
+        None => data_dir().join("DroidNestShared"),
     }
 }
 
@@ -131,6 +153,24 @@ pub fn open_folder(dir: &std::path::Path) {
     let program = "xdg-open";
     let _ = crate::procutil::hidden_command(std::path::Path::new(program))
         .arg(dir)
+        .spawn();
+}
+
+/// Open a URL in the default browser (no console window).
+pub fn open_url(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = crate::procutil::hidden_command(std::path::Path::new("cmd"))
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = crate::procutil::hidden_command(std::path::Path::new("open"))
+        .arg(url)
+        .spawn();
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let _ = crate::procutil::hidden_command(std::path::Path::new("xdg-open"))
+        .arg(url)
         .spawn();
 }
 
@@ -262,9 +302,19 @@ mod tests {
         assert_eq!(emulator_name(), "emulator.exe");
         #[cfg(not(windows))]
         assert_eq!(emulator_name(), "emulator");
-        assert!(data_dir().to_string_lossy().to_lowercase().contains("windroid"));
+        assert!(data_dir().to_string_lossy().to_lowercase().contains("droidnest"));
         assert!(["windows", "macos", "linux"].contains(&os_key()));
         assert!(["x86_64", "arm64-v8a"].contains(&host_abi()));
+        // Legacy dir migration: rename, new-wins, missing.
+        let base = std::env::temp_dir().join("droidnest-migrate-test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("windroid")).unwrap();
+        std::fs::write(base.join("windroid").join("keep.txt"), "x").unwrap();
+        let got = migrate_legacy_dir(base.join("DroidNest"), base.join("windroid"));
+        assert_eq!(got, base.join("DroidNest"));
+        assert!(base.join("DroidNest").join("keep.txt").is_file());
+        assert!(!base.join("windroid").exists());
+        let _ = std::fs::remove_dir_all(&base);
         let clock = local_clock();
         assert_eq!(clock.len(), 8, "{clock}");
         assert!(local_hour() < 24);
