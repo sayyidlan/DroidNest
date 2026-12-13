@@ -1,6 +1,6 @@
 # 贡献指南
 
-欢迎提交 Issue 和 Pull Request。DroidNest（原 WinDroid）v1.0.0 是原生 Rust 应用（egui/eframe），没有 Electron、没有网页套壳，支持 Windows / Linux / macOS。
+欢迎提交 Issue 和 Pull Request。DroidNest（原 WinDroid）v1.1.0 是原生 Rust 应用（egui/eframe），没有 Electron、没有网页套壳，支持 Windows / Linux / macOS。
 
 官网：https://droidnest.us.ci/
 
@@ -19,6 +19,5 @@
 - 与安卓侧交互一律走 ADB 封装模块，不要在各处直接拼 adb 命令。
 - 所有子进程必须隐藏窗口（`hidden_command`），不许弹黑框/控制台。
 - 界面文案走 i18n，15 种语言（含 RTL）都要齐，不能一半英文一半中文；日志和应用名同样跟随界面语言。
-- 内部标识仍是 `windroid`（数据目录 `%APPDATA%\windroid` / `~/.config/windroid`、AVD 名、共享文件夹 `WinDroidShared`），改了会丢用户数据，不要动。
-- 版本号保持 v1.0.0，只有维护者明确说升才升。
+- 改名迁移已落地：数据目录、AVD 名（`droidnest`）、共享文件夹（`DroidNestShared`）首次运行原地迁移老数据；新增内部标识一律用 droidnest，旧名只作迁移/兼容回退。
 - UI：暖阳/深夜双主题、贝塞尔圆角、无发光无渐变；不要在界面里写 "Claude" 或 "Rust 版"。

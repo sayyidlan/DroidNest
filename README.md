@@ -128,14 +128,16 @@ It also works standalone:
 - Own settings: `%APPDATA%\DroidNest\rust-settings.json` (separate file so
   the two builds never fight).
 
-## What works (v1.0.0)
+## What works (v1.1.0)
 
-**Version policy (Sayyid's decision): this is v1.0.0, and the
-version only goes up when he explicitly says so. Future builds
-stay 1.0.0 until he orders a bump — do not bump on your own.**
+v1.1.0 changes (2026-12-13): auto-update check, one-click feedback
+with auto-written issue, clipboard sync, notification forwarding,
+backup/restore, local Clash/mihomo proxy link, gamepad, location
+simulation, screen recording — plus a full audit fix pass (data
+safety, no killing other people's emulators, single instance,
+zip-slip/http-downgrade hardening, settings-row UI unification).
 
-v1.0.0 changes, fix list from Sayyid's test (2026-12-12 evening,
-seven items):
+v1.0.0 changes:
 
 - **Log hidden by default**; errors surface via status pill/cards.
 - **ComboBox gray-slab root cause fixed**: `set_visuals` only wrote
@@ -174,7 +176,7 @@ seven items):
 - **.zst image expansion** (pure-Rust ruzstd) alongside .xz/.gz,
   for the slim runtime package (system.img.zst / vendor.img.zst).
 
-Earlier v1.0.0 changes, from Sayyid's real-Windows test of v0.7.4:
+Earlier v1.0.0 changes:
 
 - **Real app icons actually extract now.** 0.7.4 grepped the APK
   listing for `ic_launcher`, but modern APKs obfuscate resource
@@ -245,7 +247,7 @@ Earlier v1.0.0 changes, from Sayyid's real-Windows test of v0.7.4:
   Lawnchair tile brings it to the foreground normally. The
   「已把模拟器窗口压回 DroidNest 后面」 log line is gone.
 
-v0.7.4 changes, from Sayyid's real-Windows test of v0.7.3:
+v0.7.4 changes:
 
 - **Settings controls are white cards now, not gray slabs.** Root
   cause: egui's `weak_bg_fill` (what Button/ComboBox/DragValue
@@ -301,7 +303,7 @@ v0.7.4 changes, from Sayyid's real-Windows test of v0.7.3:
 
 ## What works (v0.7.3)
 
-v0.7.3 changes, from Sayyid's real-Windows test of v0.7.2:
+v0.7.3 changes:
 
 - **Window icon fixed.** The taskbar button and title bar showed
   eframe's default "e" icon because the viewport icon was never set
@@ -311,7 +313,7 @@ v0.7.3 changes, from Sayyid's real-Windows test of v0.7.2:
   icons aggressively — if the old "e" sticks around, extract to a
   fresh folder (or rename the exe) and it will pick up the W.
 - **Frameless window with custom title bar.** The Windows title bar
-  (bright red under Sayyid's accent color) is gone; a 40px CDS title
+  is gone; a 40px CDS title
   bar blends with the sidebar surface, W logo + serif wordmark on
   the left, subtle minimize/maximize/close on the right (close turns
   Windows-red on hover), drag to move, double-click to maximize,
@@ -351,7 +353,7 @@ v0.7.3 changes, from Sayyid's real-Windows test of v0.7.2:
   sees （发现模拟器窗口 / 已取消置顶 / 位置）, so a failing match is
   visible instead of silent.
 
-v0.7.2 changes, from Sayyid's real-Windows test of v0.7.1:
+v0.7.2 changes:
 
 - **App list fixed.** Root causes: background results never requested a
   UI repaint (the list sat unprocessed while the UI slept), and
