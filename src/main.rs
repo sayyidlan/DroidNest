@@ -31,6 +31,7 @@ mod rtl;
 mod runtime;
 mod settings;
 mod support;
+mod sync;
 mod userdata;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod winfix;
@@ -284,6 +285,18 @@ enum Msg {
     UpdateChecked(Result<Option<support::UpdateInfo>, String>, bool),
     /// Feedback zip export finished.
     FeedbackExported(Result<PathBuf, String>),
+    /// New Android notifications (already deduped in the loop).
+    Notifs(Vec<sync::Notif>),
+    /// Status line for proxy/backup/location/record actions.
+    SyncStatus(String),
+    BackupDone(Result<PathBuf, String>),
+    RecordDone(Result<PathBuf, String>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum BackupKind {
+    Export,
+    Import,
 }
 
 #[derive(Clone)]
@@ -361,6 +374,19 @@ struct App {
     update_dismissed: bool,
     feedback_status: Option<String>,
     feedback_busy: bool,
+    yt: sync::SyncStrings,
+    sync_stop: Arc<AtomicBool>,
+    sync_running: bool,
+    notifs: Vec<sync::Notif>,
+    notif_dismissed: bool,
+    proxy_status: Option<String>,
+    backup_status: Option<String>,
+    backup_confirm: Option<BackupKind>,
+    backup_busy: bool,
+    gamepad_status: Option<String>,
+    geo_status: Option<String>,
+    recording: bool,
+    record_status: Option<String>,
 }
 
 impl App {
@@ -372,6 +398,7 @@ impl App {
         let t = i18n::strings(lang);
         let lt = i18n::lab_strings(lang);
         let st = support::strings(lang);
+        let yt = sync::strings(lang);
         runtime::set_google_env(settings.play_store);
         let theme = theme_kind(settings.theme_auto, settings.theme_dark, platform::local_hour());
         apply_theme(&cc.egui_ctx, theme);
@@ -428,6 +455,19 @@ impl App {
             update_dismissed: false,
             feedback_status: None,
             feedback_busy: false,
+            yt,
+            sync_stop: Arc::new(AtomicBool::new(true)),
+            sync_running: false,
+            notifs: Vec::new(),
+            notif_dismissed: false,
+            proxy_status: None,
+            backup_status: None,
+            backup_confirm: None,
+            backup_busy: false,
+            gamepad_status: None,
+            geo_status: None,
+            recording: false,
+            record_status: None,
         };
         // Cached app list: tiles show while Android is stopped
         // (clicking one boots Android, then launches it). The
@@ -566,12 +606,17 @@ impl App {
         }
         self.feedback_busy = true;
         let diag = self.diagnostics();
-        ctx.copy_text(diag.clone());
-        platform::open_url(&support::issue_url(&diag));
+        // Description auto-written from the log; user reviews
+        // and submits. Full text also goes on the clipboard and
+        // into the zip (issue.md) in case the URL is trimmed.
+        let draft = support::issue_draft(&diag, self.status_name(), self.lang);
+        crate::applog::append(&format!("feedback draft: {}", draft.title));
+        ctx.copy_text(draft.body.clone());
+        platform::open_url(&draft.url);
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let result = support::export_feedback_zip(&diag);
+            let result = support::export_feedback_zip(&diag, &draft.body);
             if let Ok(path) = &result {
                 if let Some(dir) = path.parent() {
                     platform::open_folder(dir);
@@ -607,6 +652,7 @@ impl App {
         self.t = i18n::strings(lang);
         self.lt = i18n::lab_strings(lang);
         self.st = support::strings(lang);
+        self.yt = sync::strings(lang);
         self.settings.language = lang.code().to_string();
         self.settings.save();
         // App tiles rename immediately: display names are
@@ -780,6 +826,9 @@ impl App {
         self.status = Status::Stopping;
         self.shared_stop.store(true, Ordering::SeqCst);
         self.shared_running = false;
+        self.sync_stop.store(true, Ordering::SeqCst);
+        self.sync_running = false;
+        self.recording = false;
         // Keep the app list: tiles stay visible while stopped
         // (cached on disk too), clicking one boots + launches.
         let tx = self.tx.clone();
@@ -982,6 +1031,10 @@ impl App {
         if self.settings.shared_folder {
             self.start_shared_sync();
         }
+        self.start_sync_loop();
+        if self.settings.proxy_enabled {
+            self.apply_proxy_now();
+        }
         // One-shot acore crash-loop auto-fix per boot.
         if let Some(rt) = self.runtime.clone() {
             let tx = self.tx.clone();
@@ -1051,6 +1104,119 @@ impl App {
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
             }
+        });
+    }
+
+    /// Clipboard + notification polling while Android runs.
+    fn start_sync_loop(&mut self) {
+        if self.sync_running || self.status != Status::Ready {
+            return;
+        }
+        if !self.settings.clipboard_sync && !self.settings.notifications {
+            return;
+        }
+        let Some(rt) = self.runtime.clone() else { return };
+        self.sync_running = true;
+        self.sync_stop.store(false, Ordering::SeqCst);
+        let stop = self.sync_stop.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let (clip_on, notif_on) = (self.settings.clipboard_sync, self.settings.notifications);
+        std::thread::spawn(move || {
+            let mut last_host = String::new();
+            let mut last_android = String::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut baseline = true;
+            let mut tick = 0u64;
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if clip_on {
+                    if let Some(host) = sync::host_clipboard_get() {
+                        let host = host.trim_end_matches(['\r', '\n']).to_string();
+                        if !host.is_empty() && host != last_host && host != last_android {
+                            if sync::android_clipboard_set(&rt, &host) {
+                                last_android = host.clone();
+                            }
+                            last_host = host;
+                        }
+                    }
+                    if let Some(android) = sync::android_clipboard_get(&rt) {
+                        if android != last_android && android != last_host {
+                            if sync::host_clipboard_set(&android) {
+                                last_host = android.clone();
+                            }
+                            last_android = android;
+                        }
+                    }
+                }
+                if notif_on && tick % 5 == 0 {
+                    let current = sync::fetch_notifications(&rt);
+                    let mut fresh = Vec::new();
+                    for n in current {
+                        let id = format!("{}|{}|{}", n.key, n.title, n.text);
+                        if seen.insert(id) && !baseline {
+                            fresh.push(n);
+                        }
+                    }
+                    baseline = false;
+                    if !fresh.is_empty() {
+                        for n in &fresh {
+                            let title = if n.title.is_empty() { n.package.clone() } else { n.title.clone() };
+                            sync::host_notify(&title, &n.text);
+                        }
+                        let _ = tx.send(Msg::Notifs(fresh));
+                        ctx.request_repaint();
+                    }
+                }
+                tick += 1;
+                for _ in 0..4 {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            }
+        });
+    }
+
+    fn restart_sync_loop(&mut self) {
+        self.sync_stop.store(true, Ordering::SeqCst);
+        self.sync_running = false;
+        // Give the old loop a moment to see the stop flag; the new
+        // loop uses a fresh flag via start_sync_loop reset below.
+        let stop = self.sync_stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            stop.store(false, Ordering::SeqCst);
+        });
+        if self.status == Status::Ready {
+            // Delay start so old/new loops don't overlap.
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                let _ = tx.send(Msg::SyncStatus(String::new()));
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn apply_proxy_now(&mut self) {
+        let Some(rt) = self.runtime.clone() else { return };
+        let (host, port) = (self.settings.proxy_host.clone(), self.settings.proxy_port);
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let ok_tpl = self.yt.proxy_applied.clone();
+        let fail_tpl = self.yt.sync_failed.clone();
+        std::thread::spawn(move || {
+            let msg = match sync::apply_proxy(&rt, &host, port) {
+                Ok(addr) => ok_tpl.replace("{addr}", &addr),
+                Err(e) => fail_tpl.replace("{error}", &e),
+            };
+            let _ = tx.send(Msg::SyncStatus(msg));
+            ctx.request_repaint();
         });
     }
 
@@ -1291,6 +1457,44 @@ impl App {
                         }
                     }
                 }
+                Msg::Notifs(fresh) => {
+                    self.notif_dismissed = false;
+                    self.notifs.extend(fresh);
+                    if self.notifs.len() > 20 {
+                        let cut = self.notifs.len() - 20;
+                        self.notifs.drain(..cut);
+                    }
+                }
+                Msg::SyncStatus(msg) => {
+                    if msg.is_empty() {
+                        // Restart-sync-loop wakeup.
+                        self.start_sync_loop();
+                    } else {
+                        self.proxy_status = Some(msg.clone());
+                        self.push_log(msg);
+                    }
+                }
+                Msg::BackupDone(result) => {
+                    self.backup_busy = false;
+                    self.backup_status = Some(match result {
+                        Ok(path) => self.fill(&self.yt.backup_done.clone(), "path", &path.display().to_string()),
+                        Err(e) => self.fill(&self.yt.backup_failed.clone(), "error", &e),
+                    });
+                    // Import may have replaced settings.
+                    self.settings = Settings::load();
+                }
+                Msg::RecordDone(result) => {
+                    self.recording = false;
+                    self.record_status = Some(match result {
+                        Ok(path) => {
+                            if let Some(dir) = path.parent() {
+                                platform::open_folder(dir);
+                            }
+                            self.fill(&self.yt.record_saved.clone(), "path", &path.display().to_string())
+                        }
+                        Err(e) => self.fill(&self.yt.record_failed.clone(), "error", &e),
+                    });
+                }
                 Msg::Cleaned => {
                     self.cleaning = false;
                     self.status = Status::Stopped;
@@ -1495,6 +1699,30 @@ impl eframe::App for App {
                             }
                             if soft_button(ui, &pal, &self.st.dismiss.clone()).clicked() {
                                 self.update_dismissed = true;
+                            }
+                        });
+                    });
+            }
+        }
+
+        if self.settings.onboarding_done && !self.notif_dismissed {
+            if let Some(n) = self.notifs.last().cloned() {
+                egui::TopBottomPanel::top("notif-banner")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(pal.surface2)
+                            .inner_margin(egui::Margin::symmetric(18, 8)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            let label = if n.text.is_empty() {
+                                n.title.clone()
+                            } else {
+                                format!("{} — {}", n.title, n.text)
+                            };
+                            ui.label(egui::RichText::new(label).size(13.5).color(pal.text));
+                            if soft_button(ui, &pal, &self.st.dismiss.clone()).clicked() {
+                                self.notif_dismissed = true;
                             }
                         });
                     });

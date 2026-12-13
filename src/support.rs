@@ -218,9 +218,24 @@ pub fn diagnostics(settings: &crate::settings::Settings, runtime: Option<&crate:
     ))
 }
 
-/// Write the feedback zip (diagnostics + sanitized logs) into
-/// `<data_dir>/feedback/` and return its path.
-pub fn export_feedback_zip(diag: &str) -> Result<PathBuf, String> {
+/// Sanitized tails of the log files, newest sources first.
+/// Shared by the feedback zip and the auto-written issue draft.
+pub fn collect_logs(max_lines: usize, max_bytes: usize) -> Vec<(String, String)> {
+    let data = crate::settings::data_dir();
+    let mut out = Vec::new();
+    for name in ["crash.log", "droidnest.log", "emulator.log", "droidnest.log.1"] {
+        if let Ok(text) = std::fs::read_to_string(data.join(name)) {
+            if !text.trim().is_empty() {
+                out.push((name.to_string(), sanitize(&tail(&text, max_lines, max_bytes))));
+            }
+        }
+    }
+    out
+}
+
+/// Write the feedback zip (diagnostics + auto-written issue
+/// draft + sanitized logs) into `<data_dir>/feedback/`.
+pub fn export_feedback_zip(diag: &str, issue_body: &str) -> Result<PathBuf, String> {
     let dir = crate::settings::data_dir().join("feedback");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stamp = crate::platform::local_clock().replace([':', ' '], "-");
@@ -235,13 +250,9 @@ pub fn export_feedback_zip(diag: &str) -> Result<PathBuf, String> {
         Ok(())
     };
     add("diagnostics.txt", diag)?;
-    let data = crate::settings::data_dir();
-    for name in ["droidnest.log", "droidnest.log.1", "emulator.log", "crash.log"] {
-        if let Ok(text) = std::fs::read_to_string(data.join(name)) {
-            if !text.trim().is_empty() {
-                add(name, &sanitize(&tail(&text, 400, 256 * 1024)))?;
-            }
-        }
+    add("issue.md", issue_body)?;
+    for (name, text) in collect_logs(400, 256 * 1024) {
+        add(&name, &text)?;
     }
     zip.finish().map_err(|e| e.to_string())?;
     Ok(path)
@@ -260,19 +271,398 @@ pub fn percent_encode(s: &str) -> String {
     out
 }
 
-/// Prefilled GitHub issue URL. Body stays short (URL limits);
-/// the full logs travel in the zip the user attaches.
-pub fn issue_url(diag: &str) -> String {
-    let title = format!("[Feedback] DroidNest {CURRENT_VERSION} on {}", crate::platform::os_key());
-    let body = format!(
-        "Describe the problem:\n\n\nSteps to reproduce:\n\n\n---\nDiagnostics:\n```\n{diag}```\n\
-         Please attach the exported droidnest-feedback-*.zip (Settings → Feedback).\n"
-    );
-    format!(
+// ---------- auto-written issue draft ----------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ErrorKind {
+    Crash,
+    Boot,
+    Download,
+    Generic,
+}
+
+pub struct IssueDraft {
+    pub title: String,
+    pub body: String,
+    pub url: String,
+}
+
+const ERROR_WORDS: &[&str] = &[
+    "panic", "fatal", "error", "failed", "failure", "exception", "crash",
+    "timed out", "timeout", "permission denied", "access denied", "refused",
+    "not found", "no such", "unable", "could not", "cannot", "invalid",
+    "missing", "exited with", "segfault", "abort",
+    // Log lines follow the UI language; cover the common ones.
+    "失败", "错误", "无法", "超时", "崩溃", "找不到", "拒绝",
+    "fehler", "fehlgeschlagen", "erreur", "échec", "ошибка", "сбой",
+];
+
+fn is_error_line(line: &str) -> bool {
+    let l = line.to_lowercase();
+    if l.contains("no error") || l.contains("0 errors") || l.contains("error: 0") {
+        return false;
+    }
+    ERROR_WORDS.iter().any(|w| l.contains(w))
+}
+
+/// Strip a leading "[timestamp]" and cap the length.
+fn clean_line(line: &str, max_chars: usize) -> String {
+    let mut s = line.trim();
+    if s.starts_with('[') {
+        if let Some(end) = s.find("] ") {
+            s = &s[end + 2..];
+        }
+    }
+    let s: String = s.chars().filter(|c| *c != '`').collect();
+    if s.chars().count() > max_chars {
+        format!("{}…", s.chars().take(max_chars).collect::<String>().trim_end())
+    } else {
+        s
+    }
+}
+
+struct ErrorSummary {
+    kind: ErrorKind,
+    headline: String,
+    excerpt: String,
+}
+
+/// Find the most recent error across the logs (crash first) and
+/// keep a few lines of context around it.
+fn summarize(logs: &[(String, String)]) -> Option<ErrorSummary> {
+    for (name, text) in logs {
+        let lines: Vec<&str> = text.lines().collect();
+        let Some(idx) = lines.iter().rposition(|l| is_error_line(l)) else {
+            continue;
+        };
+        let headline = clean_line(lines[idx], 140);
+        let lo = idx.saturating_sub(4);
+        let hi = (idx + 3).min(lines.len());
+        let mut excerpt = lines[lo..hi]
+            .iter()
+            .map(|l| clean_line(l, 300))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if excerpt.chars().count() > 1600 {
+            excerpt = excerpt.chars().rev().take(1600).collect::<String>()
+                .chars().rev().collect();
+        }
+        let h = headline.to_lowercase();
+        let kind = if name == "crash.log" || h.contains("panic") || h.contains("crash")
+            || h.contains("崩溃") || h.contains("segfault")
+        {
+            ErrorKind::Crash
+        } else if ["download", "network", "timed out", "timeout", "connection",
+                   "下载", "网络", "超时"].iter().any(|w| h.contains(w))
+        {
+            ErrorKind::Download
+        } else if name == "emulator.log"
+            || ["emulator", "boot", "adb", "avd", "模拟器", "启动"]
+                .iter().any(|w| h.contains(w))
+        {
+            ErrorKind::Boot
+        } else {
+            ErrorKind::Generic
+        };
+        return Some(ErrorSummary { kind, headline, excerpt });
+    }
+    None
+}
+
+struct IssueStrings {
+    summary: &'static str,
+    happened: &'static str,
+    steps: &'static str,
+    steps_body: &'static str,
+    expected: &'static str,
+    actual: &'static str,
+    diagnostics: &'static str,
+    auto_note: &'static str,
+    no_error: &'static str,
+    exp_crash: &'static str,
+    exp_boot: &'static str,
+    exp_download: &'static str,
+    exp_generic: &'static str,
+    attach: &'static str,
+}
+
+fn issue_strings(lang: Lang) -> IssueStrings {
+    match lang {
+        Lang::Zh => IssueStrings {
+            summary: "概要", happened: "发生了什么（根据日志自动填写）",
+            steps: "复现步骤",
+            steps_body: "1. 打开 DroidNest\n2. <!-- 如果记得，补一句你点了什么 -->",
+            expected: "期望结果", actual: "实际结果", diagnostics: "诊断信息",
+            auto_note: "这份描述由 DroidNest 根据日志自动生成，提交前请检查一遍。",
+            no_error: "日志里没有找到明确的错误（状态：{status}）。",
+            exp_crash: "DroidNest 不崩溃，能正常使用。",
+            exp_boot: "安卓正常开机并进入桌面。",
+            exp_download: "下载顺利完成。",
+            exp_generic: "操作顺利完成，不出现错误。",
+            attach: "请把导出的 droidnest-feedback-*.zip 附到这个 issue 里（设置 → 反馈）。",
+        },
+        Lang::De => IssueStrings {
+            summary: "Zusammenfassung", happened: "Was passiert ist (automatisch aus dem Log)",
+            steps: "Schritte zum Reproduzieren",
+            steps_body: "1. DroidNest öffnen\n2. <!-- Falls du dich erinnerst: was hast du angeklickt? -->",
+            expected: "Erwartetes Verhalten", actual: "Tatsächliches Verhalten",
+            diagnostics: "Diagnose",
+            auto_note: "Diese Beschreibung wurde von DroidNest automatisch aus dem Log erstellt. Bitte vor dem Absenden prüfen.",
+            no_error: "Im Log wurde kein klarer Fehler gefunden (Status: {status}).",
+            exp_crash: "DroidNest stürzt nicht ab und lässt sich normal nutzen.",
+            exp_boot: "Android startet normal bis zum Startbildschirm.",
+            exp_download: "Der Download läuft erfolgreich durch.",
+            exp_generic: "Die Aktion läuft ohne Fehler durch.",
+            attach: "Bitte die exportierte droidnest-feedback-*.zip an dieses Issue anhängen (Einstellungen → Feedback).",
+        },
+        Lang::Es => IssueStrings {
+            summary: "Resumen", happened: "Qué pasó (automático, desde el registro)",
+            steps: "Pasos para reproducirlo",
+            steps_body: "1. Abrir DroidNest\n2. <!-- Si lo recuerdas, añade qué pulsaste -->",
+            expected: "Resultado esperado", actual: "Resultado real",
+            diagnostics: "Diagnóstico",
+            auto_note: "DroidNest escribió esta descripción automáticamente desde el registro. Revísala antes de enviar.",
+            no_error: "No se encontró un error claro en el registro (estado: {status}).",
+            exp_crash: "DroidNest no se cierra y se puede usar con normalidad.",
+            exp_boot: "Android arranca con normalidad hasta la pantalla de inicio.",
+            exp_download: "La descarga termina correctamente.",
+            exp_generic: "La acción termina sin errores.",
+            attach: "Adjunta el droidnest-feedback-*.zip exportado a este issue (Ajustes → Comentarios).",
+        },
+        Lang::Fr => IssueStrings {
+            summary: "Résumé", happened: "Ce qui s'est passé (automatique, d'après le journal)",
+            steps: "Étapes pour reproduire",
+            steps_body: "1. Ouvrir DroidNest\n2. <!-- Si vous vous en souvenez, ajoutez ce que vous avez cliqué -->",
+            expected: "Résultat attendu", actual: "Résultat réel",
+            diagnostics: "Diagnostic",
+            auto_note: "DroidNest a rédigé cette description automatiquement à partir du journal. Vérifiez-la avant d'envoyer.",
+            no_error: "Aucune erreur claire dans le journal (état : {status}).",
+            exp_crash: "DroidNest ne plante pas et reste utilisable.",
+            exp_boot: "Android démarre normalement jusqu'à l'écran d'accueil.",
+            exp_download: "Le téléchargement se termine correctement.",
+            exp_generic: "L'action se termine sans erreur.",
+            attach: "Joignez le droidnest-feedback-*.zip exporté à cette issue (Réglages → Retour).",
+        },
+        Lang::Pt => IssueStrings {
+            summary: "Resumo", happened: "O que aconteceu (automático, a partir do log)",
+            steps: "Passos para reproduzir",
+            steps_body: "1. Abrir o DroidNest\n2. <!-- Se lembrar, acrescente o que você clicou -->",
+            expected: "Resultado esperado", actual: "Resultado real",
+            diagnostics: "Diagnóstico",
+            auto_note: "O DroidNest escreveu esta descrição automaticamente a partir do log. Confira antes de enviar.",
+            no_error: "Nenhum erro claro no log (status: {status}).",
+            exp_crash: "O DroidNest não trava e pode ser usado normalmente.",
+            exp_boot: "O Android inicia normalmente até a tela inicial.",
+            exp_download: "O download termina com sucesso.",
+            exp_generic: "A ação termina sem erros.",
+            attach: "Anexe o droidnest-feedback-*.zip exportado a esta issue (Configurações → Feedback).",
+        },
+        Lang::Ru => IssueStrings {
+            summary: "Кратко", happened: "Что произошло (автоматически, из лога)",
+            steps: "Шаги для воспроизведения",
+            steps_body: "1. Открыть DroidNest\n2. <!-- Если помните, добавьте, что нажимали -->",
+            expected: "Ожидаемый результат", actual: "Фактический результат",
+            diagnostics: "Диагностика",
+            auto_note: "DroidNest составил это описание автоматически по логу. Проверьте перед отправкой.",
+            no_error: "Явной ошибки в логе не найдено (статус: {status}).",
+            exp_crash: "DroidNest не падает и работает нормально.",
+            exp_boot: "Android нормально загружается до главного экрана.",
+            exp_download: "Загрузка завершается успешно.",
+            exp_generic: "Действие завершается без ошибок.",
+            attach: "Прикрепите экспортированный droidnest-feedback-*.zip к этому issue (Настройки → Обратная связь).",
+        },
+        Lang::It => IssueStrings {
+            summary: "Riepilogo", happened: "Cosa è successo (automatico, dal log)",
+            steps: "Passaggi per riprodurre",
+            steps_body: "1. Apri DroidNest\n2. <!-- Se lo ricordi, aggiungi cosa hai cliccato -->",
+            expected: "Risultato atteso", actual: "Risultato effettivo",
+            diagnostics: "Diagnostica",
+            auto_note: "DroidNest ha scritto questa descrizione automaticamente dal log. Controllala prima di inviare.",
+            no_error: "Nessun errore chiaro nel log (stato: {status}).",
+            exp_crash: "DroidNest non si chiude e si usa normalmente.",
+            exp_boot: "Android si avvia normalmente fino alla schermata home.",
+            exp_download: "Il download si completa correttamente.",
+            exp_generic: "L'azione si completa senza errori.",
+            attach: "Allega il droidnest-feedback-*.zip esportato a questa issue (Impostazioni → Feedback).",
+        },
+        Lang::Ug => IssueStrings {
+            summary: "قىسقىچە", happened: "نېمە بولدى (خاتىرىدىن ئاپتوماتىك)",
+            steps: "قايتا كۆرۈش قەدەملىرى",
+            steps_body: "1. DroidNest نى ئېچىش\n2. <!-- ئېسىڭىزدە بولسا، نېمىنى باسقىنىڭىزنى قوشۇڭ -->",
+            expected: "كۈتۈلگەن نەتىجە", actual: "ئەمەلىي نەتىجە",
+            diagnostics: "دىئاگنوز",
+            auto_note: "بۇ چۈشەندۈرۈشنى DroidNest خاتىرىدىن ئاپتوماتىك يازدى. يوللاشتىن بۇرۇن تەكشۈرۈڭ.",
+            no_error: "خاتىرىدە ئېنىق خاتالىق تېپىلمىدى (ھالەت: {status}).",
+            exp_crash: "DroidNest چۈشۈپ كەتمەي نورمال ئىشلىتىلىدۇ.",
+            exp_boot: "Android نورمال قوزغىلىپ باش ئېكرانغا كىرىدۇ.",
+            exp_download: "چۈشۈرۈش مۇۋەپپەقىيەتلىك تاماملىنىدۇ.",
+            exp_generic: "مەشغۇلات خاتالىقسىز تاماملىنىدۇ.",
+            attach: "چىقىرىلغان droidnest-feedback-*.zip نى بۇ issue غا قوشۇڭ (تەڭشەك → پىكىر).",
+        },
+        Lang::Bn => IssueStrings {
+            summary: "সারাংশ", happened: "কী ঘটেছে (লগ থেকে স্বয়ংক্রিয়)",
+            steps: "পুনরায় ঘটানোর ধাপ",
+            steps_body: "1. DroidNest খুলুন\n2. <!-- মনে থাকলে, কী ক্লিক করেছিলেন যোগ করুন -->",
+            expected: "প্রত্যাশিত ফলাফল", actual: "প্রকৃত ফলাফল",
+            diagnostics: "ডায়াগনস্টিক",
+            auto_note: "DroidNest লগ থেকে এই বিবরণ স্বয়ংক্রিয়ভাবে লিখেছে। পাঠানোর আগে দেখে নিন।",
+            no_error: "লগে স্পষ্ট কোনো ত্রুটি পাওয়া যায়নি (অবস্থা: {status})।",
+            exp_crash: "DroidNest ক্র্যাশ না করে স্বাভাবিকভাবে চলে।",
+            exp_boot: "Android স্বাভাবিকভাবে হোম স্ক্রিন পর্যন্ত চালু হয়।",
+            exp_download: "ডাউনলোড সফলভাবে শেষ হয়।",
+            exp_generic: "কাজটি ত্রুটি ছাড়াই শেষ হয়।",
+            attach: "রপ্তানি করা droidnest-feedback-*.zip এই issue-তে সংযুক্ত করুন (সেটিংস → মতামত)।",
+        },
+        Lang::Hi => IssueStrings {
+            summary: "सारांश", happened: "क्या हुआ (लॉग से स्वचालित)",
+            steps: "दोहराने के चरण",
+            steps_body: "1. DroidNest खोलें\n2. <!-- याद हो तो जोड़ें कि आपने क्या क्लिक किया था -->",
+            expected: "अपेक्षित परिणाम", actual: "वास्तविक परिणाम",
+            diagnostics: "डायग्नोस्टिक्स",
+            auto_note: "DroidNest ने यह विवरण लॉग से अपने आप लिखा है। भेजने से पहले जाँच लें।",
+            no_error: "लॉग में कोई स्पष्ट त्रुटि नहीं मिली (स्थिति: {status})।",
+            exp_crash: "DroidNest क्रैश न हो और सामान्य रूप से चले।",
+            exp_boot: "Android सामान्य रूप से होम स्क्रीन तक चालू हो।",
+            exp_download: "डाउनलोड सफलतापूर्वक पूरा हो।",
+            exp_generic: "कार्य बिना त्रुटि के पूरा हो।",
+            attach: "निर्यात किया गया droidnest-feedback-*.zip इस issue में संलग्न करें (सेटिंग्स → प्रतिक्रिया)।",
+        },
+        Lang::Ms => IssueStrings {
+            summary: "Ringkasan", happened: "Apa yang berlaku (automatik, dari log)",
+            steps: "Langkah untuk ulang semula",
+            steps_body: "1. Buka DroidNest\n2. <!-- Jika ingat, tambah apa yang anda klik -->",
+            expected: "Hasil yang dijangka", actual: "Hasil sebenar",
+            diagnostics: "Diagnostik",
+            auto_note: "DroidNest menulis penerangan ini secara automatik dari log. Semak sebelum hantar.",
+            no_error: "Tiada ralat yang jelas dalam log (status: {status}).",
+            exp_crash: "DroidNest tidak ranap dan boleh digunakan seperti biasa.",
+            exp_boot: "Android bermula seperti biasa hingga skrin utama.",
+            exp_download: "Muat turun selesai dengan jayanya.",
+            exp_generic: "Tindakan selesai tanpa ralat.",
+            attach: "Lampirkan droidnest-feedback-*.zip yang dieksport pada issue ini (Tetapan → Maklum balas).",
+        },
+        Lang::Kk => IssueStrings {
+            summary: "Қысқаша", happened: "Не болды (логтан автоматты)",
+            steps: "Қайталау қадамдары",
+            steps_body: "1. DroidNest ашу\n2. <!-- Есіңізде болса, нені басқаныңызды қосыңыз -->",
+            expected: "Күтілетін нәтиже", actual: "Нақты нәтиже",
+            diagnostics: "Диагностика",
+            auto_note: "Бұл сипаттаманы DroidNest логтан автоматты жазды. Жібермес бұрын тексеріңіз.",
+            no_error: "Логта анық қате табылмады (күйі: {status}).",
+            exp_crash: "DroidNest құламай, қалыпты жұмыс істейді.",
+            exp_boot: "Android қалыпты жүктеліп, басты экранға шығады.",
+            exp_download: "Жүктеу сәтті аяқталады.",
+            exp_generic: "Әрекет қатесіз аяқталады.",
+            attach: "Экспортталған droidnest-feedback-*.zip файлын осы issue-ға тіркеңіз (Параметрлер → Кері байланыс).",
+        },
+        Lang::KkArab => IssueStrings {
+            summary: "قىسقاشا", happened: "نە بولدى (لوگتان اۆتوماتتى)",
+            steps: "قايتالاۋ قادامدارى",
+            steps_body: "1. DroidNest اشۋ\n2. <!-- ەسىڭىزدە بولسا، نەنى باسقانىڭىزدى قوسىڭىز -->",
+            expected: "كۇتىلەتىن ناتيجە", actual: "ناقتى ناتيجە",
+            diagnostics: "ديياگنوستيكا",
+            auto_note: "بۇل سيپاتتامانى DroidNest لوگتان اۆتوماتتى جازدى. جىبەرمەس بۇرىن تەكسەرىڭىز.",
+            no_error: "لوگتا انىق قاتە تابىلمادى (كۇيى: {status}).",
+            exp_crash: "DroidNest قۇلاماي، قالىپتى جۇمىس ىستەيدى.",
+            exp_boot: "Android قالىپتى جۇكتەلىپ، باستى ەكرانعا شىعادى.",
+            exp_download: "جۇكتەۋ ساتتى اياقتالادى.",
+            exp_generic: "ارەكەت قاتەسىز اياقتالادى.",
+            attach: "ەكسپورتتالعان droidnest-feedback-*.zip فايلىن وسى issue-عا تىركەڭىز (پارامەترلەر → كەرى بايلانىس).",
+        },
+        Lang::Ar => IssueStrings {
+            summary: "الملخص", happened: "ما حدث (تلقائيًا من السجل)",
+            steps: "خطوات إعادة الإنتاج",
+            steps_body: "1. افتح DroidNest\n2. <!-- إن كنت تتذكر، أضف ما نقرت عليه -->",
+            expected: "النتيجة المتوقعة", actual: "النتيجة الفعلية",
+            diagnostics: "التشخيص",
+            auto_note: "كتب DroidNest هذا الوصف تلقائيًا من السجل. راجعه قبل الإرسال.",
+            no_error: "لم يتم العثور على خطأ واضح في السجل (الحالة: {status}).",
+            exp_crash: "لا يتعطل DroidNest ويعمل بشكل طبيعي.",
+            exp_boot: "يبدأ Android بشكل طبيعي حتى الشاشة الرئيسية.",
+            exp_download: "يكتمل التنزيل بنجاح.",
+            exp_generic: "يكتمل الإجراء دون أخطاء.",
+            attach: "أرفق ملف droidnest-feedback-*.zip المصدَّر بهذه الـ issue (الإعدادات ← ملاحظات).",
+        },
+        Lang::En => IssueStrings {
+            summary: "Summary", happened: "What happened (auto-filled from the log)",
+            steps: "Steps to reproduce",
+            steps_body: "1. Open DroidNest\n2. <!-- Add the one click/action here if you remember it -->",
+            expected: "Expected", actual: "Actual", diagnostics: "Diagnostics",
+            auto_note: "DroidNest wrote this description automatically from the log. Please review it before submitting.",
+            no_error: "No clear error found in the log (status: {status}).",
+            exp_crash: "DroidNest does not crash and stays usable.",
+            exp_boot: "Android boots normally to the home screen.",
+            exp_download: "The download completes successfully.",
+            exp_generic: "The action completes without an error.",
+            attach: "Please attach the exported droidnest-feedback-*.zip (Settings → Feedback).",
+        },
+    }
+}
+
+/// Build the full issue draft from the current logs: title,
+/// summary, what happened, expected/actual and diagnostics are
+/// written automatically; the user only reviews and submits
+/// (steps keep one minimal placeholder).
+pub fn issue_draft(diag: &str, status: &str, lang: Lang) -> IssueDraft {
+    let logs = collect_logs(200, 128 * 1024);
+    draft_from_logs(diag, status, lang, &logs)
+}
+
+fn draft_from_logs(diag: &str, status: &str, lang: Lang, logs: &[(String, String)]) -> IssueDraft {
+    let t = issue_strings(lang);
+    let os = crate::platform::os_key();
+    let summary = summarize(logs);
+    let (title, summary_line, happened, expected, actual) = match &summary {
+        Some(s) => {
+            let expected = match s.kind {
+                ErrorKind::Crash => t.exp_crash,
+                ErrorKind::Boot => t.exp_boot,
+                ErrorKind::Download => t.exp_download,
+                ErrorKind::Generic => t.exp_generic,
+            };
+            (
+                format!("[Bug] {}", clean_line(&s.headline, 80)),
+                format!("DroidNest {CURRENT_VERSION} on {os} — {}", s.headline),
+                format!("```\n{}\n```", s.excerpt),
+                expected.to_string(),
+                s.headline.clone(),
+            )
+        }
+        None => (
+            format!("[Feedback] DroidNest {CURRENT_VERSION} on {os}"),
+            t.no_error.replace("{status}", status),
+            t.no_error.replace("{status}", status),
+            t.exp_generic.to_string(),
+            t.no_error.replace("{status}", status),
+        ),
+    };
+    let build = |excerpt_cap: usize| {
+        let happened = if happened.chars().count() > excerpt_cap {
+            format!("```\n{}…\n```", happened.chars().take(excerpt_cap).collect::<String>())
+        } else {
+            happened.clone()
+        };
+        format!(
+            "## {}\n{summary_line}\n\n## {}\n{happened}\n\n## {}\n{}\n\n## {}\n{expected}\n\n## {}\n{actual}\n\n## {}\n```\n{diag}```\n{}\n\n_{}_\n",
+            t.summary, t.happened, t.steps, t.steps_body, t.expected,
+            t.actual, t.diagnostics, t.attach, t.auto_note,
+        )
+    };
+    // GitHub prefill URLs have a practical length limit; trim
+    // the log excerpt (full logs are in the zip) until it fits.
+    let mut body = build(usize::MAX);
+    for cap in [900, 400, 120] {
+        if percent_encode(&body).len() <= 6500 {
+            break;
+        }
+        body = build(cap);
+    }
+    let url = format!(
         "https://github.com/{REPO}/issues/new?title={}&body={}",
         percent_encode(&title),
         percent_encode(&body)
-    )
+    );
+    IssueDraft { title, body, url }
 }
 
 /// Panic hook: append the crash to `<data_dir>/crash.log` so the
@@ -375,7 +765,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "Later",
             update_failed: "Update check failed: {error}",
             feedback: "Feedback / report a problem",
-            feedback_desc: "Exports a log zip and opens a prefilled GitHub issue. Logs are cleaned of usernames and e-mail addresses; nothing is uploaded automatically.",
+            feedback_desc: "Exports a log zip and opens a prefilled GitHub issue. Logs are cleaned of usernames and e-mail addresses; nothing is uploaded automatically. The description is written for you from the log — just review and submit.",
             feedback_btn: "Export logs & open issue",
             copy_diag: "Copy diagnostics",
             copied: "Diagnostics copied.",
@@ -393,7 +783,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "稍后",
             update_failed: "检查更新失败：{error}",
             feedback: "反馈 / 报告问题",
-            feedback_desc: "导出日志压缩包并打开预填好的 GitHub issue。日志会去掉用户名和邮箱，不会自动上传任何东西。",
+            feedback_desc: "导出日志压缩包并打开预填好的 GitHub issue。日志会去掉用户名和邮箱，不会自动上传任何东西。 描述会根据日志自动写好，检查一遍提交就行。",
             feedback_btn: "导出日志并打开 issue",
             copy_diag: "复制诊断信息",
             copied: "诊断信息已复制。",
@@ -411,7 +801,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "Später",
             update_failed: "Update-Prüfung fehlgeschlagen: {error}",
             feedback: "Feedback / Problem melden",
-            feedback_desc: "Exportiert ein Log-Zip und öffnet ein vorausgefülltes GitHub-Issue. Logs werden von Benutzernamen und E-Mails bereinigt; nichts wird automatisch hochgeladen.",
+            feedback_desc: "Exportiert ein Log-Zip und öffnet ein vorausgefülltes GitHub-Issue. Logs werden von Benutzernamen und E-Mails bereinigt; nichts wird automatisch hochgeladen. Die Beschreibung wird aus dem Log für dich geschrieben — nur prüfen und absenden.",
             feedback_btn: "Logs exportieren & Issue öffnen",
             copy_diag: "Diagnose kopieren",
             copied: "Diagnose kopiert.",
@@ -429,7 +819,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "Más tarde",
             update_failed: "La comprobación falló: {error}",
             feedback: "Comentarios / informar de un problema",
-            feedback_desc: "Exporta un zip con registros y abre un issue de GitHub prellenado. Los registros se limpian de nombres de usuario y correos; nada se sube automáticamente.",
+            feedback_desc: "Exporta un zip con registros y abre un issue de GitHub prellenado. Los registros se limpian de nombres de usuario y correos; nada se sube automáticamente. La descripción se escribe sola desde el registro: solo revísala y envíala.",
             feedback_btn: "Exportar registros y abrir issue",
             copy_diag: "Copiar diagnóstico",
             copied: "Diagnóstico copiado.",
@@ -447,7 +837,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "Plus tard",
             update_failed: "Échec de la vérification : {error}",
             feedback: "Retour / signaler un problème",
-            feedback_desc: "Exporte un zip de journaux et ouvre une issue GitHub préremplie. Les journaux sont nettoyés des noms d'utilisateur et e-mails ; rien n'est envoyé automatiquement.",
+            feedback_desc: "Exporte un zip de journaux et ouvre une issue GitHub préremplie. Les journaux sont nettoyés des noms d'utilisateur et e-mails ; rien n'est envoyé automatiquement. La description est rédigée pour vous à partir du journal : relisez et envoyez.",
             feedback_btn: "Exporter les journaux et ouvrir l'issue",
             copy_diag: "Copier le diagnostic",
             copied: "Diagnostic copié.",
@@ -465,7 +855,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "Depois",
             update_failed: "A verificação falhou: {error}",
             feedback: "Feedback / relatar um problema",
-            feedback_desc: "Exporta um zip de logs e abre uma issue do GitHub pré-preenchida. Os logs são limpos de nomes de usuário e e-mails; nada é enviado automaticamente.",
+            feedback_desc: "Exporta um zip de logs e abre uma issue do GitHub pré-preenchida. Os logs são limpos de nomes de usuário e e-mails; nada é enviado automaticamente. A descrição é escrita para você a partir do log — é só conferir e enviar.",
             feedback_btn: "Exportar logs e abrir issue",
             copy_diag: "Copiar diagnóstico",
             copied: "Diagnóstico copiado.",
@@ -483,7 +873,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "Позже",
             update_failed: "Проверка обновлений не удалась: {error}",
             feedback: "Обратная связь / сообщить о проблеме",
-            feedback_desc: "Экспортирует zip с логами и открывает заполненный GitHub issue. Из логов удаляются имена пользователей и адреса почты; ничего не загружается автоматически.",
+            feedback_desc: "Экспортирует zip с логами и открывает заполненный GitHub issue. Из логов удаляются имена пользователей и адреса почты; ничего не загружается автоматически. Описание составится само по логу — просто проверьте и отправьте.",
             feedback_btn: "Экспорт логов и открыть issue",
             copy_diag: "Копировать диагностику",
             copied: "Диагностика скопирована.",
@@ -501,7 +891,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "Più tardi",
             update_failed: "Controllo aggiornamenti fallito: {error}",
             feedback: "Feedback / segnala un problema",
-            feedback_desc: "Esporta uno zip dei log e apre una issue GitHub precompilata. I log sono ripuliti da nomi utente ed e-mail; nulla viene caricato automaticamente.",
+            feedback_desc: "Esporta uno zip dei log e apre una issue GitHub precompilata. I log sono ripuliti da nomi utente ed e-mail; nulla viene caricato automaticamente. La descrizione viene scritta per te dal log: controllala e invia.",
             feedback_btn: "Esporta log e apri issue",
             copy_diag: "Copia diagnostica",
             copied: "Diagnostica copiata.",
@@ -519,7 +909,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "كېيىن",
             update_failed: "يېڭىلاشنى تەكشۈرۈش مەغلۇپ بولدى: {error}",
             feedback: "پىكىر / مەسىلە دوكلات قىلىش",
-            feedback_desc: "خاتىرە zip چىقىرىپ، ئالدىن تولدۇرۇلغان GitHub issue ئاچىدۇ. خاتىرىلەردىن ئىشلەتكۈچى نامى ۋە ئېلخەت ئۆچۈرۈلىدۇ؛ ھېچنېمە ئاپتوماتىك يوللانمايدۇ.",
+            feedback_desc: "خاتىرە zip چىقىرىپ، ئالدىن تولدۇرۇلغان GitHub issue ئاچىدۇ. خاتىرىلەردىن ئىشلەتكۈچى نامى ۋە ئېلخەت ئۆچۈرۈلىدۇ؛ ھېچنېمە ئاپتوماتىك يوللانمايدۇ. چۈشەندۈرۈش خاتىرىدىن ئاپتوماتىك يېزىلىدۇ — تەكشۈرۈپ يوللاڭ.",
             feedback_btn: "خاتىرىنى چىقىرىپ issue ئېچىش",
             copy_diag: "دىئاگنوزنى كۆچۈرۈش",
             copied: "دىئاگنوز كۆچۈرۈلدى.",
@@ -537,7 +927,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "পরে",
             update_failed: "আপডেট পরীক্ষা ব্যর্থ: {error}",
             feedback: "মতামত / সমস্যা জানান",
-            feedback_desc: "লগের zip রপ্তানি করে আগে থেকে ভরা GitHub issue খোলে। লগ থেকে ব্যবহারকারীর নাম ও ইমেল মুছে ফেলা হয়; কিছুই স্বয়ংক্রিয়ভাবে আপলোড হয় না।",
+            feedback_desc: "লগের zip রপ্তানি করে আগে থেকে ভরা GitHub issue খোলে। লগ থেকে ব্যবহারকারীর নাম ও ইমেল মুছে ফেলা হয়; কিছুই স্বয়ংক্রিয়ভাবে আপলোড হয় না। বিবরণ লগ থেকে নিজে নিজে লেখা হয় — দেখে পাঠালেই হবে।",
             feedback_btn: "লগ রপ্তানি ও issue খুলুন",
             copy_diag: "ডায়াগনস্টিক কপি করুন",
             copied: "ডায়াগনস্টিক কপি হয়েছে।",
@@ -555,7 +945,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "बाद में",
             update_failed: "अपडेट जाँच विफल: {error}",
             feedback: "प्रतिक्रिया / समस्या बताएँ",
-            feedback_desc: "लॉग zip निर्यात करता है और पहले से भरा GitHub issue खोलता है। लॉग से उपयोगकर्ता नाम और ईमेल हटाए जाते हैं; कुछ भी अपने आप अपलोड नहीं होता।",
+            feedback_desc: "लॉग zip निर्यात करता है और पहले से भरा GitHub issue खोलता है। लॉग से उपयोगकर्ता नाम और ईमेल हटाए जाते हैं; कुछ भी अपने आप अपलोड नहीं होता। विवरण लॉग से अपने आप लिखा जाता है — जाँचकर भेज दें।",
             feedback_btn: "लॉग निर्यात करें और issue खोलें",
             copy_diag: "डायग्नोस्टिक्स कॉपी करें",
             copied: "डायग्नोस्टिक्स कॉपी हो गया।",
@@ -573,7 +963,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "Kemudian",
             update_failed: "Semakan kemas kini gagal: {error}",
             feedback: "Maklum balas / laporkan masalah",
-            feedback_desc: "Eksport zip log dan buka issue GitHub yang telah diisi. Log dibersihkan daripada nama pengguna dan e-mel; tiada apa dimuat naik secara automatik.",
+            feedback_desc: "Eksport zip log dan buka issue GitHub yang telah diisi. Log dibersihkan daripada nama pengguna dan e-mel; tiada apa dimuat naik secara automatik. Penerangan ditulis untuk anda dari log — semak dan hantar sahaja.",
             feedback_btn: "Eksport log & buka issue",
             copy_diag: "Salin diagnostik",
             copied: "Diagnostik disalin.",
@@ -591,7 +981,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "Кейін",
             update_failed: "Жаңартуды тексеру сәтсіз: {error}",
             feedback: "Кері байланыс / мәселені хабарлау",
-            feedback_desc: "Лог zip экспорттап, алдын ала толтырылған GitHub issue ашады. Логтардан пайдаланушы аты мен пошта өшіріледі; ештеңе автоматты жүктелмейді.",
+            feedback_desc: "Лог zip экспорттап, алдын ала толтырылған GitHub issue ашады. Логтардан пайдаланушы аты мен пошта өшіріледі; ештеңе автоматты жүктелмейді. Сипаттама логтан өзі жазылады — тексеріп жіберіңіз.",
             feedback_btn: "Логты экспорттап issue ашу",
             copy_diag: "Диагностиканы көшіру",
             copied: "Диагностика көшірілді.",
@@ -609,7 +999,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "كەيىن",
             update_failed: "جاڭارتۋدى تەكسەرۋ ساتسىز: {error}",
             feedback: "كەرى بايلانىس / ماسەلەنى حابارلاۋ",
-            feedback_desc: "لوگ zip ەكسپورتتاپ، الدىن الا تولتىرىلعان GitHub issue اشادى. لوگتاردان پايدالانۋشى اتى مەن پوشتا وشىرىلەدى؛ ەشتەڭە اۆتوماتتى جۇكتەلمەيدى.",
+            feedback_desc: "لوگ zip ەكسپورتتاپ، الدىن الا تولتىرىلعان GitHub issue اشادى. لوگتاردان پايدالانۋشى اتى مەن پوشتا وشىرىلەدى؛ ەشتەڭە اۆتوماتتى جۇكتەلمەيدى. سيپاتتاما لوگتان ءوزى جازىلادى — تەكسەرىپ جىبەرىڭىز.",
             feedback_btn: "لوگتى ەكسپورتتاپ issue اشۋ",
             copy_diag: "ديياگنوستيكانى كوشىرۋ",
             copied: "ديياگنوستيكا كوشىرىلدى.",
@@ -627,7 +1017,7 @@ fn raw(lang: Lang) -> Raw {
             dismiss: "لاحقًا",
             update_failed: "فشل التحقق من التحديث: {error}",
             feedback: "ملاحظات / الإبلاغ عن مشكلة",
-            feedback_desc: "يصدّر ملف zip للسجلات ويفتح issue في GitHub معبأة مسبقًا. تُنظَّف السجلات من أسماء المستخدمين والبريد؛ لا يُرفع شيء تلقائيًا.",
+            feedback_desc: "يصدّر ملف zip للسجلات ويفتح issue في GitHub معبأة مسبقًا. تُنظَّف السجلات من أسماء المستخدمين والبريد؛ لا يُرفع شيء تلقائيًا. يُكتب الوصف لك من السجل — راجعه وأرسله فقط.",
             feedback_btn: "تصدير السجلات وفتح issue",
             copy_diag: "نسخ التشخيص",
             copied: "تم نسخ التشخيص.",
@@ -675,9 +1065,57 @@ mod tests {
         let s = sanitize("mail me at bob@example.com please");
         assert!(!s.contains("bob@example.com"), "{s}");
         assert_eq!(percent_encode("a b&c"), "a%20b%26c");
-        let url = issue_url("DroidNest 1.0.0\n");
-        assert!(url.starts_with("https://github.com/sayyidlan/DroidNest/issues/new?title="));
-        assert!(!url.contains(' '));
+        let draft = draft_from_logs("DroidNest 1.0.0\n", "ready", Lang::En, &[]);
+        assert!(draft.url.starts_with("https://github.com/sayyidlan/DroidNest/issues/new?title="));
+        assert!(!draft.url.contains(' '));
+    }
+
+    #[test]
+    fn draft_auto_writes_from_crash_log() {
+        let logs = vec![(
+            "crash.log".to_string(),
+            "[2026-12-13 13:00:00] panic: index out of bounds\nbacktrace line".to_string(),
+        )];
+        let d = draft_from_logs("DroidNest 1.0.0\nOS: windows\n", "ready", Lang::Zh, &logs);
+        assert!(d.title.contains("panic: index out of bounds"), "{}", d.title);
+        assert!(d.body.contains("## 概要"));
+        assert!(d.body.contains("DroidNest 不崩溃"));
+        assert!(d.body.contains("## 实际结果\npanic: index out of bounds"));
+        assert!(d.body.contains("补一句你点了什么"));
+        assert!(percent_encode(&d.body).len() <= 6500);
+    }
+
+    #[test]
+    fn draft_picks_last_error_and_kind() {
+        let logs = vec![(
+            "droidnest.log".to_string(),
+            "[t] starting\n[t] download failed: connection timed out\n[t] retrying".to_string(),
+        )];
+        let d = draft_from_logs("diag\n", "deploying", Lang::En, &logs);
+        assert!(d.title.starts_with("[Bug] download failed"), "{}", d.title);
+        assert!(d.body.contains("The download completes successfully."));
+        assert!(d.body.contains("## Steps to reproduce"));
+    }
+
+    #[test]
+    fn draft_no_error_and_all_languages() {
+        for lang in Lang::ALL {
+            let d = draft_from_logs("diag\n", "stopped", lang, &[]);
+            assert!(d.title.starts_with("[Feedback]"), "{lang:?}");
+            assert!(d.body.contains("stopped"), "{lang:?}: {}", d.body);
+            assert!(d.body.contains("1. "), "{lang:?}");
+            assert!(!d.url.contains(' '));
+        }
+    }
+
+    #[test]
+    fn draft_url_stays_within_limit() {
+        let big = (0..200).map(|i| format!("[t] error line {i} {}", "x".repeat(200)))
+            .collect::<Vec<_>>().join("\n");
+        let logs = vec![("emulator.log".to_string(), big)];
+        let d = draft_from_logs(&"diag line\n".repeat(50), "starting", Lang::En, &logs);
+        assert!(percent_encode(&d.body).len() <= 7000, "{}", percent_encode(&d.body).len());
+        assert!(d.body.contains("Android boots normally"));
     }
 
     #[test]
