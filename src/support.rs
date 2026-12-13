@@ -13,7 +13,7 @@
 use crate::i18n::Lang;
 use crate::rtl;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub const REPO: &str = "sayyidlan/DroidNest";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
