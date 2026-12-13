@@ -3,8 +3,8 @@
   <h1>DroidNest</h1>
   <p><strong>Android with Play Store and root</strong><br>On Windows, Linux and macOS — like WSA, but with Play Store and root.</p>
   <p>
-    <a href="https://github.com/sayyidlan/WinDroid/releases"><img src="https://img.shields.io/github/v/release/sayyidlan/WinDroid?label=Release&style=flat-square" alt="Release"></a>
-    <a href="https://github.com/sayyidlan/WinDroid/releases"><img src="https://img.shields.io/github/downloads/sayyidlan/WinDroid/total?style=flat-square" alt="Downloads"></a>
+    <a href="https://github.com/sayyidlan/DroidNest/releases"><img src="https://img.shields.io/github/v/release/sayyidlan/DroidNest?label=Release&style=flat-square" alt="Release"></a>
+    <a href="https://github.com/sayyidlan/DroidNest/releases"><img src="https://img.shields.io/github/downloads/sayyidlan/DroidNest/total?style=flat-square" alt="Downloads"></a>
     <img src="https://img.shields.io/badge/Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-x64-0078D6?style=flat-square" alt="Windows · Linux · macOS">
     <img src="https://img.shields.io/badge/Android-14-3DDC84?style=flat-square" alt="Android 14">
     <img src="https://img.shields.io/badge/Rust-native-DEA584?style=flat-square" alt="Rust native">
@@ -12,7 +12,7 @@
   </p>
   <p>
     <a href="https://droidnest.us.ci/">Website</a> ·
-    <a href="https://github.com/sayyidlan/WinDroid/releases">Download</a> ·
+    <a href="https://github.com/sayyidlan/DroidNest/releases">Download</a> ·
     <a href="https://discord.gg/Qmt93kEBf">Discord</a>
   </p>
   <p><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a></p>
@@ -28,10 +28,10 @@ auto-switching by time of day).
 
 ## Download (v1.1.0)
 
-Get it from [GitHub Releases](https://github.com/sayyidlan/WinDroid/releases)
+Get it from [GitHub Releases](https://github.com/sayyidlan/DroidNest/releases)
 (tag `v1.1.0`):
 
-- Windows: [`DroidNest-win64.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest-win64.zip) + `runtime.zip` (~1.36 GB Android runtime)
+- Windows: [`DroidNest.exe`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest.exe) (~10 MB) + `runtime.zip` (~1.36 GB Android runtime)
 - Linux x86_64: [`DroidNest_1.1.0_amd64.deb`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest_1.1.0_amd64.deb) (Debian/Ubuntu) or [`DroidNest-v1.1.0-linux-x86_64.tar.gz`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest-v1.1.0-linux-x86_64.tar.gz) (any distro) or [`DroidNest-1.1.0-x86_64.AppImage`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest-1.1.0-x86_64.AppImage) (AppImage, no install)
 - macOS (Apple Silicon + Intel): [`DroidNest-1.1.0-macos-universal.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest-1.1.0-macos-universal.zip)
   (universal `.app`; arm64/x86_64 packages also on the release page)
