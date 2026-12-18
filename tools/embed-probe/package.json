@@ -1,7 +1,0 @@
-{
-  "name": "windroid-embed-probe",
-  "productName": "WinDroid Embed Probe",
-  "version": "0.0.1",
-  "private": true,
-  "main": "index.js"
-}
