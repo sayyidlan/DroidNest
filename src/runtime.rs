@@ -361,33 +361,90 @@ pub fn find_image(sys_root: &Path) -> Option<ImageChoice> {
     found.into_iter().next()
 }
 
-/// Locate a usable runtime, in order:
-/// 1. Same folder as this exe (`runtime\`, `resources\runtime\`) — the
-///    standalone layout, no Electron install needed.
-/// 2. `runtime.dir` from the Electron settings.json (existing install).
-/// 3. Sibling `DroidNest*`/`WinDroid*` folders next to the exe's folder (light build
-///    sitting beside the full build), newest first.
-/// 4. `%APPDATA%\DroidNest\runtime`.
-pub fn discover() -> Option<Runtime> {
-    let (electron_dir, electron_avd) = settings::electron_runtime_dirs();
-    let exe_dir = procutil::exe_dir();
-    let data = settings::data_dir();
+/// Normalize a user-picked / remembered folder to a runtime root:
+/// the folder itself, or `runtime\` / `resources\runtime\` inside
+/// it (picking the install folder instead of the runtime folder
+/// is the common mistake). None when no layout validates.
+pub fn validate_runtime_path(picked: &Path) -> Option<PathBuf> {
+    for root in [
+        picked.to_path_buf(),
+        picked.join("runtime"),
+        picked.join("resources").join("runtime"),
+    ] {
+        if is_runtime_dir(&root) {
+            return Some(root);
+        }
+    }
+    None
+}
 
+/// Build a Runtime from a validated root, or None when the system
+/// image is missing from both the root and the data dir.
+fn runtime_at(root: PathBuf, data: &Path, electron_avd: &str) -> Option<Runtime> {
+    if !is_runtime_dir(&root) {
+        return None;
+    }
+    // System images: runtime's own first, then the data dir's copy
+    // (older installs kept images under %APPDATA%\DroidNest).
+    let (sys_img_root, image) = match find_image(&root.join("system-images")) {
+        Some(img) => (root.join("system-images"), img),
+        None => match find_image(&data.join("system-images")) {
+            Some(img) => (data.join("system-images"), img),
+            None => return None,
+        },
+    };
+    let avd_home = if !electron_avd.is_empty() {
+        PathBuf::from(electron_avd)
+    } else {
+        data.join("avd")
+    };
+    Some(Runtime {
+        emulator_exe: root.join("emulator").join(platform::emulator_name()),
+        adb_exe: root.join("platform-tools").join(platform::adb_name()),
+        root,
+        sys_img_root,
+        image,
+        avd_home,
+    })
+}
+
+/// Candidate roots in priority order. Pure (unit-tested): the
+/// remembered / manually chosen path always comes first.
+fn runtime_candidates(
+    saved: &str,
+    exe_dir: &Path,
+    electron_dir: &str,
+    data: &Path,
+) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+    let saved = saved.trim();
+    if !saved.is_empty() {
+        if let Some(root) = validate_runtime_path(Path::new(saved)) {
+            candidates.push(root);
+        } else {
+            // Keep the raw path as a candidate too: validation can
+            // fail transiently (drive not mounted yet) and the
+            // image may live under the data dir.
+            candidates.push(PathBuf::from(saved));
+        }
+    }
     candidates.push(exe_dir.join("runtime"));
     candidates.push(exe_dir.join("resources").join("runtime"));
     if !electron_dir.is_empty() {
-        candidates.push(PathBuf::from(&electron_dir));
+        candidates.push(PathBuf::from(electron_dir));
     }
     if let Some(parent) = exe_dir.parent() {
         candidates.push(parent.join("runtime"));
         candidates.push(parent.join("resources").join("runtime"));
-        // Sibling WinDroid* folders, newest first (mirror findSiblingRuntime).
+        // Sibling DroidNest*/WinDroid* folders, newest first
+        // (mirror findSiblingRuntime).
         let mut siblings: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(parent) {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().to_lowercase();
-                if e.path().is_dir() && name.starts_with("droidnest") || name.starts_with("windroid") {
+                if e.path().is_dir()
+                    && (name.starts_with("droidnest") || name.starts_with("windroid"))
+                {
                     let mtime = e
                         .metadata()
                         .and_then(|m| m.modified())
@@ -403,34 +460,37 @@ pub fn discover() -> Option<Runtime> {
         }
     }
     candidates.push(data.join("runtime"));
+    candidates
+}
 
-    for root in candidates {
-        if !is_runtime_dir(&root) {
+/// Locate a usable runtime, in order:
+/// 1. The remembered / manually chosen path (`runtime_path` in
+///    rust-settings.json) — set in Settings or recorded by the
+///    last successful discovery, so moving the exe never loses it.
+/// 2. Same folder as this exe (`runtime\`, `resources\runtime\`) —
+///    the standalone layout, no Electron install needed.
+/// 3. `runtime.dir` from the Electron settings.json (existing install).
+/// 4. Sibling `DroidNest*`/`WinDroid*` folders next to the exe's
+///    folder (light build beside the full build), newest first.
+/// 5. `%APPDATA%\DroidNest\runtime`.
+/// On success the root is written back to rust-settings.json when
+/// it changed, so the next launch tries it first.
+pub fn discover() -> Option<Runtime> {
+    let (electron_dir, electron_avd) = settings::electron_runtime_dirs();
+    let exe_dir = procutil::exe_dir();
+    let data = settings::data_dir();
+    let mut settings = Settings::load();
+
+    for root in runtime_candidates(&settings.runtime_path, &exe_dir, &electron_dir, &data) {
+        let Some(rt) = runtime_at(root, &data, &electron_avd) else {
             continue;
-        }
-        // System images: runtime's own first, then the data dir's copy
-        // (older installs kept images under %APPDATA%\DroidNest).
-        let (sys_img_root, image) =
-            match find_image(&root.join("system-images")) {
-                Some(img) => (root.join("system-images"), img),
-                None => match find_image(&data.join("system-images")) {
-                    Some(img) => (data.join("system-images"), img),
-                    None => continue,
-                },
-            };
-        let avd_home = if !electron_avd.is_empty() {
-            PathBuf::from(&electron_avd)
-        } else {
-            data.join("avd")
         };
-        return Some(Runtime {
-            emulator_exe: root.join("emulator").join(platform::emulator_name()),
-            adb_exe: root.join("platform-tools").join(platform::adb_name()),
-            root,
-            sys_img_root,
-            image,
-            avd_home,
-        });
+        let root_text = rt.root.display().to_string();
+        if settings.runtime_path != root_text {
+            settings.runtime_path = root_text;
+            settings.save();
+        }
+        return Some(rt);
     }
     None
 }
@@ -2426,5 +2486,46 @@ mod verify_tests {
         std::fs::write(&src, b"not zstd at all").unwrap();
         let dst = dir.join("system.img.part");
         assert!(expand_one(&src, &dst).is_err());
+    }
+
+    #[test]
+    fn saved_runtime_path_is_first_candidate_and_validates() {
+        // Fake runtime tree: emulator + adb + expanded image
+        // (sparse system.img past the 100 MiB floor).
+        let base = std::env::temp_dir().join(format!("droidnest-rt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("elsewhere").join("runtime");
+        let img = root
+            .join("system-images")
+            .join("android-34")
+            .join("google_apis_playstore")
+            .join(platform::host_abi());
+        std::fs::create_dir_all(root.join("emulator")).unwrap();
+        std::fs::create_dir_all(root.join("platform-tools")).unwrap();
+        std::fs::create_dir_all(&img).unwrap();
+        std::fs::write(root.join("emulator").join(platform::emulator_name()), b"x").unwrap();
+        std::fs::write(root.join("platform-tools").join(platform::adb_name()), b"x").unwrap();
+        std::fs::write(img.join("kernel-ranchu"), b"x").unwrap();
+        let f = std::fs::File::create(img.join("system.img")).unwrap();
+        f.set_len(101 * 1024 * 1024).unwrap();
+        drop(f);
+
+        // Picking the root, its parent, or a resources parent all
+        // normalize to the root; junk does not validate.
+        assert_eq!(validate_runtime_path(&root), Some(root.clone()));
+        assert_eq!(validate_runtime_path(&base.join("elsewhere")), Some(root.clone()));
+        assert_eq!(validate_runtime_path(&base), None);
+
+        // Remembered path beats the same-folder layout.
+        let exe_dir = base.join("app");
+        let cands = runtime_candidates(
+            &root.display().to_string(),
+            &exe_dir,
+            "",
+            &base.join("data"),
+        );
+        assert_eq!(cands.first(), Some(&root));
+        assert_eq!(cands.get(1), Some(&exe_dir.join("runtime")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

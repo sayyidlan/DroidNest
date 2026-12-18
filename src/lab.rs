@@ -87,7 +87,7 @@ pub fn parse_magisk_apk(json: &str) -> Option<(String, u64)> {
 fn fetch_magisk_apk_url() -> Result<(String, u64), String> {
     let mut resp = crate::download::agent()
         .get(MAGISK_RELEASE_API)
-        .header("User-Agent", "DroidNest/1.1.0")
+        .header("User-Agent", concat!("DroidNest/", env!("CARGO_PKG_VERSION")))
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| e.to_string())?;

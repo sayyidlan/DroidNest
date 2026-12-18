@@ -1,6 +1,6 @@
 [package]
 name = "droidnest"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "DroidNest — Android with Play Store and root, on Windows, Linux and macOS"
 license = "MIT"

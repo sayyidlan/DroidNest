@@ -247,7 +247,7 @@ fn download_resumable_inner(
     }
 
     let agent = agent();
-    let mut req = agent.get(url).header("User-Agent", "DroidNest/1.1.0");
+    let mut req = agent.get(url).header("User-Agent", concat!("DroidNest/", env!("CARGO_PKG_VERSION")));
     if have > 0 {
         req = req.header("Range", &format!("bytes={have}-"));
     }
@@ -480,7 +480,7 @@ pub fn runtime_asset_base() -> &'static str {
 fn fetch_release_body(url: &str) -> Result<String, String> {
     let mut resp = agent()
         .get(url)
-        .header("User-Agent", "DroidNest/1.1.0")
+        .header("User-Agent", concat!("DroidNest/", env!("CARGO_PKG_VERSION")))
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| log_fill(&log_strings().err_release, "error", &e.to_string()))?;
@@ -642,7 +642,7 @@ fn fetch_text(url: &str) -> Result<String, String> {
         .map_err(|e| log_fill(&log_strings().err_release, "error", &e))?;
     let mut resp = agent()
         .get(url)
-        .header("User-Agent", "DroidNest/1.1.0")
+        .header("User-Agent", concat!("DroidNest/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| log_fill(&log_strings().err_release, "error", &e.to_string()))?;
     if resp.status().as_u16() != 200 {

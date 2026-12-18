@@ -23,6 +23,7 @@ mod applog;
 mod download;
 mod apkicon;
 mod emulator;
+mod ime;
 mod lab;
 mod platform;
 mod procutil;
@@ -39,7 +40,7 @@ mod winfix;
 use adb::{Adb, AppInfo};
 use emulator::RunningEmulator;
 use runtime::Runtime;
-use i18n::{LabStrings, Lang, Strings};
+use i18n::{ImeStrings, LabStrings, Lang, Strings};
 use settings::{Settings, GPU_MODES, RESOLUTIONS};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -71,7 +72,9 @@ struct Palette {
     surface1: egui::Color32,
     /// Surface 2 — cards.
     surface2: egui::Color32,
-    /// Surface 3 — elevated / inputs / popovers.
+    /// Surface 3 — elevated token, kept for the ladder; boxes
+    /// themselves all use surface2 (one box style).
+    #[allow(dead_code)]
     surface3: egui::Color32,
     /// Alpha-1 ghost hover fill (5%).
     hover: egui::Color32,
@@ -103,6 +106,26 @@ struct Palette {
     shadow_alpha: u8,
     dark: bool,
 }
+
+/// One box style for the whole UI （所有框一个风格）: every card,
+/// dialog, popup, tile and settings row is a squircle with this
+/// radius, a 1px hairline `pal.border` stroke and `pal.surface2`
+/// fill (settings rows sit on surface1 inside the surface2 modal,
+/// same radius/border/padding). Controls inside boxes (buttons,
+/// inputs, dropdowns, nav rows) share CONTROL_RADIUS. Pills
+/// (toggle, segmented, status) are the one deliberate exception.
+const BOX_RADIUS: f32 = 20.0;
+const CONTROL_RADIUS: f32 = 14.0;
+/// Card inner padding, same everywhere.
+const BOX_MARGIN: egui::Margin = egui::Margin {
+    left: 24,
+    right: 24,
+    top: 20,
+    bottom: 20,
+};
+/// Settings-row box inner padding (rows are boxes too).
+const ROW_MARGIN_X: f32 = 18.0;
+const ROW_MARGIN_Y: f32 = 14.0;
 
 const fn rgb(r: u8, g: u8, b: u8) -> egui::Color32 {
     egui::Color32::from_rgb(r, g, b)
@@ -275,6 +298,8 @@ enum Msg {
     /// First-boot Lawnchair install + set-default finished; only
     /// now may Android be presented as ready.
     LawnchairReady,
+    /// Built-in Rime IME setup/update finished (ok = default now).
+    ImeDone(bool),
     Cleaned,
     RuntimeProgress(download::Progress),
     /// Magisk one-click patch finished.
@@ -314,6 +339,50 @@ enum Pending {
     Install(PathBuf),
 }
 
+/// Consecutive-duplicate log merger: identical lines back to
+/// back collapse into one entry with a ×N count.
+#[derive(Default)]
+struct LogDedup {
+    last: Option<String>,
+    count: usize,
+}
+
+enum LogPush {
+    /// New line; `ended_streak` carries the previous line and its
+    /// total count when a repeat streak just ended.
+    Append {
+        ended_streak: Option<(String, usize)>,
+    },
+    /// Repeat of the previous line; new total count.
+    Merge(usize),
+}
+
+impl LogDedup {
+    fn push(&mut self, line: &str) -> LogPush {
+        if self.last.as_deref() == Some(line) {
+            self.count += 1;
+            return LogPush::Merge(self.count);
+        }
+        let ended = if self.count > 1 {
+            self.last.take().map(|prev| (prev, self.count))
+        } else {
+            None
+        };
+        self.last = Some(line.to_string());
+        self.count = 1;
+        LogPush::Append {
+            ended_streak: ended,
+        }
+    }
+}
+
+/// Sweep-action dedup key: digits (pids, coordinates) stripped,
+/// so the same enforcement action logs once per boot no matter
+/// where the window was.
+fn sweep_action_key(action: &str) -> String {
+    action.chars().filter(|c| !c.is_ascii_digit()).collect()
+}
+
 struct App {
     /// Stored so background threads can wake the UI after sending a
     /// Msg. Without request_repaint, egui sleeps once Ready and
@@ -331,6 +400,17 @@ struct App {
     icons: std::collections::HashMap<String, egui::TextureHandle>,
     search: String,
     log: Vec<String>,
+    /// Consecutive-duplicate log merging (×N).
+    log_dedup: LogDedup,
+    /// Sweep action kinds already logged this boot (digits
+    /// stripped), so repeated enforcement logs once per state.
+    sweep_logged: std::collections::HashSet<String>,
+    /// Emulator position seen last sweep; persisted only when
+    /// the same spot is seen twice (drag finished).
+    emu_pos_candidate: Option<(i32, i32)>,
+    /// Settings runtime-path text field + invalid flag.
+    runtime_path_input: String,
+    runtime_path_invalid: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     pending: Option<Pending>,
@@ -350,6 +430,9 @@ struct App {
     emu_missing_logged: bool,
     /// Minimized-start escape hatch already applied this boot.
     emu_minimized_done: bool,
+    /// Initial window placement (saved/centered) already applied
+    /// this boot; sweep places it the moment the window appears.
+    emu_placed_done: bool,
     /// Theme the DWM window border was last set for.
     dwm_theme: Option<ThemeKind>,
     ready_at: Option<std::time::Instant>,
@@ -384,6 +467,9 @@ struct App {
     /// First-boot Lawnchair install thread in flight; close/stop
     /// during it must stop the emulator, not wait forever.
     lawnchair_installing: bool,
+    /// IME strings + setup/update thread in flight.
+    it: ImeStrings,
+    ime_busy: bool,
     /// Support strings (update + feedback) in current language.
     st: support::SupportStrings,
     update_info: Option<support::UpdateInfo>,
@@ -417,12 +503,14 @@ impl App {
         i18n::set_log_language(lang);
         let t = i18n::strings(lang);
         let lt = i18n::lab_strings(lang);
+        let it = i18n::ime_strings(lang);
         let st = support::strings(lang);
         let yt = sync::strings(lang);
         runtime::set_google_env(settings.play_store);
         let theme = theme_kind(settings.theme_auto, settings.theme_dark, platform::local_hour());
         apply_theme(&cc.egui_ctx, theme);
         let (tx, rx) = channel();
+        let runtime_path_input = settings.runtime_path.clone();
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             settings,
@@ -434,6 +522,11 @@ impl App {
             icons: std::collections::HashMap::new(),
             search: String::new(),
             log: Vec::new(),
+            log_dedup: LogDedup::default(),
+            sweep_logged: std::collections::HashSet::new(),
+            emu_pos_candidate: None,
+            runtime_path_input,
+            runtime_path_invalid: false,
             tx,
             rx,
             pending: None,
@@ -451,6 +544,7 @@ impl App {
             emu_seen_logged: Vec::new(),
             emu_missing_logged: false,
             emu_minimized_done: false,
+            emu_placed_done: false,
             dwm_theme: None,
             ready_at: None,
             show_settings: false,
@@ -472,6 +566,8 @@ impl App {
             shared_round: Arc::new(AtomicBool::new(false)),
             manual_sync_busy: false,
             lawnchair_installing: false,
+            it,
+            ime_busy: false,
             st,
             update_info: None,
             update_checking: false,
@@ -522,6 +618,10 @@ impl App {
             app.start_deploy();
         } else {
             app.runtime = runtime::discover();
+            if let Some(rt) = &app.runtime {
+                app.settings.runtime_path = rt.root.display().to_string();
+                app.runtime_path_input = app.settings.runtime_path.clone();
+            }
             match &app.runtime {
                 Some(rt) => {
                     app.status = Status::Stopped;
@@ -609,6 +709,66 @@ impl App {
         });
     }
 
+    /// First-boot built-in Rime IME setup in the background:
+    /// install Trime, deploy full rime-ice, set default. The
+    /// status hint + log explain the first-open compile wait.
+    fn start_ime_setup(&mut self) {
+        if self.ime_busy
+            || !self.settings.ime_enabled
+            || (self.settings.ime_done
+                && self.settings.ime_storage_preset_done
+                && self.settings.ime_preset_v2_done
+                && self.settings.ime_preset_v3_done)
+        {
+            return;
+        }
+        let Some(rt) = self.runtime.clone() else { return };
+        self.ime_busy = true;
+        self.push_log(self.it.ime_ready_hint.clone());
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let log = |line: String| {
+                let _ = tx.send(Msg::Log(line));
+                ctx.request_repaint();
+            };
+            let ok = ime::prepare_ime(&rt, &log);
+            let _ = tx.send(Msg::ImeDone(ok));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Settings manual update: latest Trime + rime-ice from the
+    /// official GitHub repos, verified and redeployed.
+    fn start_ime_update(&mut self) {
+        if self.ime_busy {
+            return;
+        }
+        let Some(rt) = self.runtime.clone() else { return };
+        self.ime_busy = true;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let log = |line: String| {
+                let _ = tx.send(Msg::Log(line));
+                ctx.request_repaint();
+            };
+            let ok = match ime::update_ime(&rt, &log) {
+                Ok(()) => true,
+                Err(e) => {
+                    log(crate::i18n::log_fill(
+                        &crate::i18n::ime_log().log_failed,
+                        "error",
+                        &e,
+                    ));
+                    false
+                }
+            };
+            let _ = tx.send(Msg::ImeDone(ok));
+            ctx.request_repaint();
+        });
+    }
+
     fn status_name(&self) -> &'static str {
         match self.status {
             Status::NoRuntime => "no-runtime",
@@ -677,6 +837,7 @@ impl App {
         i18n::set_log_language(lang);
         self.t = i18n::strings(lang);
         self.lt = i18n::lab_strings(lang);
+        self.it = i18n::ime_strings(lang);
         self.st = support::strings(lang);
         self.yt = sync::strings(lang);
         self.settings.language = lang.code().to_string();
@@ -731,12 +892,26 @@ impl App {
     }
 
     fn push_log(&mut self, line: String) {
-        // Persist every line: diagnostics must survive closing
-        // the app (%APPDATA%\DroidNest\droidnest.log).
-        crate::applog::append(&line);
-        self.log.push(line);
-        if self.log.len() > 300 {
-            self.log.drain(..self.log.len() - 300);
+        // Consecutive duplicates merge into one ×N line (Clash
+        // port detection / window enforcement used to spam the
+        // log). The file gets the first line, plus a ×N summary
+        // when the streak ends, so counts survive closing.
+        match self.log_dedup.push(&line) {
+            LogPush::Append { ended_streak } => {
+                if let Some((prev, n)) = ended_streak {
+                    crate::applog::append(&format!("{prev} ×{n}"));
+                }
+                crate::applog::append(&line);
+                self.log.push(line);
+                if self.log.len() > 300 {
+                    self.log.drain(..self.log.len() - 300);
+                }
+            }
+            LogPush::Merge(n) => {
+                if let Some(last) = self.log.last_mut() {
+                    *last = format!("{line} ×{n}");
+                }
+            }
         }
     }
 
@@ -770,6 +945,11 @@ impl App {
             return;
         }
         self.runtime = runtime::discover();
+        if let Some(rt) = &self.runtime {
+            self.settings.runtime_path = rt.root.display().to_string();
+            self.runtime_path_input = self.settings.runtime_path.clone();
+            self.runtime_path_invalid = false;
+        }
         match &self.runtime {
             Some(rt) => {
                 self.status = Status::Stopped;
@@ -780,6 +960,28 @@ impl App {
                 self.status = Status::NoRuntime;
                 let line = self.t.log_still_no_runtime.clone();
                 self.push_log(line);
+            }
+        }
+    }
+
+    /// Manually chosen runtime folder (Settings picker / typed
+    /// path): validate, persist, and take effect immediately —
+    /// unless Android is running, in which case the saved path
+    /// applies on the next start and the live runtime is left
+    /// alone. Invalid folders are flagged in the UI, not saved.
+    fn apply_runtime_path(&mut self, picked: PathBuf) {
+        match runtime::validate_runtime_path(&picked) {
+            Some(root) => {
+                self.settings.runtime_path = root.display().to_string();
+                self.runtime_path_input = self.settings.runtime_path.clone();
+                self.runtime_path_invalid = false;
+                self.settings.save();
+                if !matches!(self.status, Status::Starting | Status::Ready) {
+                    self.redetect();
+                }
+            }
+            None => {
+                self.runtime_path_invalid = true;
             }
         }
     }
@@ -825,8 +1027,11 @@ impl App {
         self.pending = pending;
         self.status = Status::Starting;
         self.emu_seen_logged.clear();
+        self.sweep_logged.clear();
+        self.emu_pos_candidate = None;
         self.emu_missing_logged = false;
         self.emu_minimized_done = false;
+        self.emu_placed_done = false;
         self.cancel_start.store(false, Ordering::SeqCst);
         let settings = self.settings.clone();
         let tx = self.tx.clone();
@@ -876,7 +1081,7 @@ impl App {
         let tex = ctx.load_texture(
             format!("app-icon-{package}"),
             color,
-            egui::TextureOptions::LINEAR,
+            icon_texture_options(),
         );
         self.icons.insert(package.to_string(), tex);
     }
@@ -1053,6 +1258,9 @@ impl App {
                 }
             });
         }
+        // Built-in Rime IME first-boot setup (background; the
+        // log/status hint covers the first-open compile wait).
+        self.start_ime_setup();
         if self.settings.shared_folder {
             self.start_shared_sync();
         }
@@ -1505,6 +1713,27 @@ impl App {
                     self.busy_action = false;
                     self.push_log(e);
                 }
+                Msg::ImeDone(ok) => {
+                    self.ime_busy = false;
+                    if ok
+                        && !(self.settings.ime_done
+                            && self.settings.ime_storage_preset_done
+                            && self.settings.ime_preset_v2_done
+                && self.settings.ime_preset_v3_done)
+                    {
+                        self.settings.ime_done = true;
+                        self.settings.ime_storage_preset_done = true;
+                        self.settings.ime_preset_v2_done = true;
+                        self.settings.ime_preset_v3_done = true;
+                        self.settings.save();
+                    }
+                    // IME must never appear as an app tile; the
+                    // grid filter already excludes IME packages,
+                    // refresh so a just-installed Trime is gone.
+                    if ok {
+                        self.refresh_apps();
+                    }
+                }
                 Msg::MagiskDone(result) => {
                     self.magisk_busy = false;
                     if let Err(e) = result {
@@ -1833,15 +2062,36 @@ impl eframe::App for App {
         // area if partly off-screen (plus the optional
         // minimized-start). No z-order enforcement, no pushing it
         // behind DroidNest — that overshot (0.7.4).
+        // Defer the window sweep while the user is actively
+        // scrolling: EnumWindows + per-window process queries on
+        // the UI thread every 300ms hitched scroll frames. It
+        // runs on the first frame after scrolling stops.
+        let scrolling = ctx.input(|i| i.smooth_scroll_delta.length() > 0.1);
         if matches!(self.status, Status::Starting | Status::Ready)
+            && !scrolling
             && self.last_topmost_sweep.elapsed() >= std::time::Duration::from_millis(300)
         {
             self.last_topmost_sweep = std::time::Instant::now();
             let minimize = self.settings.emu_minimized && !self.emu_minimized_done;
+            // No emulator window-position flag exists; place the
+            // window at the saved spot (or centered) via sweep as
+            // soon as it appears, once per boot.
+            let place = if self.emu_placed_done {
+                None
+            } else {
+                Some(match (self.settings.emu_window_x, self.settings.emu_window_y) {
+                    (Some(x), Some(y)) => Some((x, y)),
+                    _ => None,
+                })
+            };
             let report = winfix::sweep_emulator_windows(
                 self.runtime.as_ref().map(|rt| rt.root.as_path()),
                 minimize,
+                place,
             );
+            if report.placed {
+                self.emu_placed_done = true;
+            }
             for seen in &report.seen {
                 if !self.emu_seen_logged.contains(seen) {
                     self.emu_seen_logged.push(seen.clone());
@@ -1849,8 +2099,27 @@ impl eframe::App for App {
                 }
             }
             for action in &report.actions {
-                // Timestamped so action frequency is visible.
-                self.push_log(format!("[{}] {action}", platform::local_clock()));
+                // Only state changes log: the same enforcement
+                // (topmost cleared, window moved back) repeating
+                // every 300ms sweep is one log line per boot,
+                // not a spam stream. push_log ×N merging covers
+                // identical consecutive lines on top of this.
+                if self.sweep_logged.insert(sweep_action_key(action)) {
+                    self.push_log(action.clone());
+                }
+            }
+            // Persist where the user left the emulator window,
+            // once it sits still for two sweeps (drag finished).
+            if let Some(pos) = report.emu_pos {
+                if self.emu_pos_candidate == Some(pos)
+                    && (self.settings.emu_window_x, self.settings.emu_window_y)
+                        != (Some(pos.0), Some(pos.1))
+                {
+                    self.settings.emu_window_x = Some(pos.0);
+                    self.settings.emu_window_y = Some(pos.1);
+                    self.settings.save();
+                }
+                self.emu_pos_candidate = Some(pos);
             }
             if report.minimized {
                 self.emu_minimized_done = true;
@@ -2003,7 +2272,7 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::new()
                     .fill(pal.surface0)
-                    .inner_margin(egui::Margin::symmetric(18, 7)),
+                    .inner_margin(egui::Margin::symmetric(18, 8)),
             )
             .show(ctx, |ui| self.hint_bar_ui(ui));
 
@@ -2020,6 +2289,13 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pal.surface1))
             .show(ctx, |ui| {
+                if self.show_settings {
+                    // The settings modal + dim cover the page;
+                    // rendering the app grid behind it every frame
+                    // doubled the paint cost while scrolling
+                    // settings. Flat fill keeps the dimmed look.
+                    return;
+                }
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(32, 26))
                     .show(ui, |ui| match self.page {
@@ -2037,8 +2313,6 @@ impl eframe::App for App {
                     squircle_card(
                         ui,
                         &pal,
-                        20.0,
-                        egui::Margin::symmetric(30, 20),
                         true,
                         |ui| {
                             ui.label(
@@ -2599,11 +2873,11 @@ impl App {
             egui::Vec2::new(ui.available_width(), 240.0),
             egui::Sense::hover(),
         );
-        paint_squircle_rect(ui.painter(), rect, 20.0, pal.surface2, egui::Stroke::new(1.0_f32, pal.border));
+        paint_squircle_rect(ui.painter(), rect, BOX_RADIUS, pal.surface2, egui::Stroke::new(1.0_f32, pal.border));
         paint_squircle_rect(
             ui.painter(),
             rect.shrink(10.0),
-            14.0,
+            CONTROL_RADIUS,
             egui::Color32::TRANSPARENT,
             egui::Stroke::new(
                 1.0_f32,
@@ -2713,6 +2987,7 @@ impl App {
         let mut lab_geo_apply = false;
         let mut lab_record_toggle = false;
         let mut support_check = false;
+        let mut ime_update = false;
         let mut support_download = false;
         let mut support_feedback = false;
         let mut support_copy = false;
@@ -2730,10 +3005,10 @@ impl App {
                 paint_squircle(
                     ui.painter(),
                     rect.translate(egui::Vec2::new(0.0, 10.0)),
-                    24.0,
+                    BOX_RADIUS,
                     egui::Color32::from_rgba_unmultiplied(0, 0, 0, pal.shadow_alpha),
                 );
-                paint_squircle_rect(ui.painter(), rect, 24.0, pal.surface2, egui::Stroke::new(1.0_f32, pal.border));
+                paint_squircle_rect(ui.painter(), rect, BOX_RADIUS, pal.surface2, egui::Stroke::new(1.0_f32, pal.border));
                 // Nav column: left in LTR, right in RTL. Width
                 // adapts to the longest section label in this
                 // language (Kazakh labels clipped at 228px).
@@ -2759,7 +3034,7 @@ impl App {
                 } else {
                     egui::Rect::from_min_size(rect.left_top(), egui::Vec2::new(nav_w, rect.height()))
                 };
-                paint_squircle(ui.painter(), nav_rect, 24.0, pal.surface0);
+                paint_squircle(ui.painter(), nav_rect, BOX_RADIUS, pal.surface0);
                 let square = if rtl {
                     egui::Rect::from_min_max(
                         nav_rect.left_top(),
@@ -2812,12 +3087,12 @@ impl App {
                         0.15,
                     );
                     if i == self.settings_section {
-                        paint_squircle(ui.painter(), item, 12.0, pal.selected);
+                        paint_squircle(ui.painter(), item, CONTROL_RADIUS, pal.selected);
                     } else if hover_t > 0.01 {
                         paint_squircle(
                             ui.painter(),
                             item,
-                            12.0,
+                            CONTROL_RADIUS,
                             egui::Color32::from_rgba_unmultiplied(
                                 pal.hover.r(),
                                 pal.hover.g(),
@@ -2863,7 +3138,7 @@ impl App {
                 };
                 let close = ui.interact(close_rect, egui::Id::new("settings-close"), egui::Sense::click());
                 if close.hovered() {
-                    paint_squircle(ui.painter(), close_rect, 10.0, pal.hover);
+                    paint_squircle(ui.painter(), close_rect, CONTROL_RADIUS, pal.hover);
                 }
                 let cc = close_rect.center();
                 let x_stroke = egui::Stroke::new(1.3_f32, pal.secondary);
@@ -2916,7 +3191,52 @@ impl App {
                                 None => self.t.runtime_not_found.clone(),
                             };
                             let label = self.t.runtime_location.clone();
-                            setting_row(ui, &pal, &label, Some(&path_text), rtl, |ui| {
+                            let desc = format!(
+                                "{}\n{}",
+                                self.t.runtime_path_desc, path_text
+                            );
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                let btn = self.t.runtime_choose_folder.clone();
+                                if soft_button(ui, &pal, &btn).clicked() {
+                                    if let Some(dir) = rfd::FileDialog::new()
+                                        .set_title(btn.clone())
+                                        .pick_folder()
+                                    {
+                                        self.apply_runtime_path(dir);
+                                    }
+                                }
+                                ui.add_space(8.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.runtime_path_input,
+                                    )
+                                    .hint_text("D:\\DroidNest\\runtime")
+                                    .margin(egui::Margin::symmetric(14, 9))
+                                    .desired_width(170.0_f32.min(ui.available_width())),
+                                );
+                                let entered = resp.has_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if entered || resp.lost_focus() {
+                                    let typed = self.runtime_path_input.trim().to_string();
+                                    if !typed.is_empty()
+                                        && typed != self.settings.runtime_path
+                                    {
+                                        self.apply_runtime_path(PathBuf::from(typed));
+                                    }
+                                }
+                            });
+                            if self.runtime_path_invalid {
+                                ui.label(
+                                    egui::RichText::new(
+                                        self.t.runtime_path_invalid.clone(),
+                                    )
+                                    .size(13.0)
+                                    .color(pal.red),
+                                );
+                                ui.add_space(12.0);
+                            }
+                            let label = self.t.redetect.clone();
+                            setting_row(ui, &pal, &label, None, rtl, |ui| {
                                 let btn = self.t.redetect.clone();
                                 if soft_button(ui, &pal, &btn).clicked() {
                                     self.redetect();
@@ -2964,7 +3284,7 @@ impl App {
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.settings.runtime_url)
                                         .hint_text("https://…/runtime.zip")
-                                        .margin(egui::Margin::symmetric(12, 8))
+                                        .margin(egui::Margin::symmetric(14, 9))
                                         .desired_width(240.0_f32.min(ui.available_width())),
                                 );
                                 if resp.changed() {
@@ -3035,6 +3355,43 @@ impl App {
                                 );
                                 ui.add_space(14.0);
                             }
+                            // Built-in Rime IME (Trime + full rime-ice)
+                            let label = self.it.ime_title.clone();
+                            let desc = self.it.ime_desc.clone();
+                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
+                                if toggle_switch(ui, &pal, &mut self.settings.ime_enabled, rtl).changed() {
+                                    changed = true;
+                                    if self.settings.ime_enabled {
+                                        // Re-enable = set up again next
+                                        // boot (or now, if running).
+                                        self.settings.ime_done = false;
+                                        self.settings.ime_storage_preset_done = false;
+                                        self.settings.ime_preset_v2_done = false;
+                                        self.settings.ime_preset_v3_done = false;
+                                        if self.status == Status::Ready {
+                                            ime_update = false;
+                                        }
+                                    }
+                                }
+                            });
+                            let label = if self.ime_busy {
+                                self.it.ime_updating.clone()
+                            } else {
+                                self.it.ime_update_btn.clone()
+                            };
+                            setting_row(ui, &pal, &label, None, rtl, |ui| {
+                                let btn = label.clone();
+                                if ui
+                                    .add_enabled_ui(
+                                        !self.ime_busy && self.status == Status::Ready,
+                                        |ui| soft_button(ui, &pal, &btn),
+                                    )
+                                    .inner
+                                    .clicked()
+                                {
+                                    ime_update = true;
+                                }
+                            });
                             let label = self.t.emu_minimized.clone();
                             let desc = self.t.emu_minimized_desc.clone();
                             setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
@@ -3483,7 +3840,7 @@ impl App {
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.settings.proxy_host)
                                         .hint_text("127.0.0.1")
-                                        .margin(egui::Margin::symmetric(12, 8))
+                                        .margin(egui::Margin::symmetric(14, 9))
                                         .desired_width(150.0_f32.min(ui.available_width())),
                                 );
                                 if resp.changed() {
@@ -3641,6 +3998,9 @@ impl App {
             });
         if support_check {
             self.start_update_check(true);
+        }
+        if ime_update {
+            self.start_ime_update();
         }
         if support_download {
             if let Some(info) = &self.update_info {
@@ -3890,8 +4250,6 @@ impl App {
                     squircle_card(
                         ui,
                         &pal,
-                        20.0,
-                        egui::Margin::symmetric(26, 22),
                         true,
                         |ui| {
                             ui.with_layout(
@@ -4007,8 +4365,6 @@ impl App {
         squircle_card(
             ui,
             &pal,
-            20.0,
-            egui::Margin::symmetric(18, 12),
             false,
             |ui| {
                 egui::ScrollArea::vertical()
@@ -4287,11 +4643,14 @@ fn squircle_points(rect: egui::Rect, radius: f32) -> Vec<egui::Pos2> {
             egui::pos2(l + e, t),
         ),
     ];
-    let mut points = Vec::with_capacity(4 * 13);
+    let mut points = Vec::with_capacity(4 * 8);
     for (p0, p1, p2, p3) in corners {
-        // Flatten the cubic Bézier into 12 segments.
-        for i in 0..=12 {
-            let t = i as f32 / 12.0;
+        // Flatten the cubic Bézier into 7 segments: at card radii
+        // (<=20pt) this is visually identical to 12 but nearly
+        // halves per-shape tessellation, which egui redoes for
+        // every card on every frame.
+        for i in 0..=7 {
+            let t = i as f32 / 7.0;
             let u = 1.0 - t;
             let w0 = u * u * u;
             let w1 = 3.0 * u * u * t;
@@ -4351,15 +4710,14 @@ fn paint_squircle_rect(
 fn squircle_card<R>(
     ui: &mut egui::Ui,
     pal: &Palette,
-    radius: f32,
-    margin: egui::Margin,
     shadow: bool,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
+    let radius = BOX_RADIUS;
     let shadow_idx = ui.painter().add(egui::Shape::Noop);
     let card_idx = ui.painter().add(egui::Shape::Noop);
     let response = egui::Frame::new()
-        .inner_margin(margin)
+        .inner_margin(BOX_MARGIN)
         .show(ui, add_contents);
     let rect = response.response.rect;
     if shadow {
@@ -4415,13 +4773,13 @@ fn cds_dropdown(
     paint_squircle(
         ui.painter(),
         face.translate(egui::Vec2::new(0.0, 1.0)),
-        14.0,
+        CONTROL_RADIUS,
         egui::Color32::from_rgba_unmultiplied(0, 0, 0, pal.shadow_alpha / 2),
     );
     paint_squircle_rect(
         ui.painter(),
         face,
-        14.0,
+        CONTROL_RADIUS,
         lerp_color(pal.control, pal.control_hover, hover_t),
         egui::Stroke::new(
             1.0_f32,
@@ -4510,14 +4868,14 @@ fn cds_dropdown(
                     paint_squircle(
                         ui.painter(),
                         prect.translate(egui::Vec2::new(0.0, 6.0)),
-                        16.0,
+                        BOX_RADIUS,
                         egui::Color32::from_rgba_unmultiplied(0, 0, 0, pal.shadow_alpha),
                     );
                     paint_squircle_rect(
                         ui.painter(),
                         prect,
-                        16.0,
-                        pal.surface3,
+                        BOX_RADIUS,
+                        pal.surface2,
                         egui::Stroke::new(1.0_f32, pal.border),
                     );
                     let inner = prect.shrink(6.0);
@@ -4540,9 +4898,9 @@ fn cds_dropdown(
                                     egui::Sense::click(),
                                 );
                                 if i == selected {
-                                    paint_squircle(ui.painter(), row, 10.0, pal.selected);
+                                    paint_squircle(ui.painter(), row, CONTROL_RADIUS, pal.selected);
                                 } else if resp.hovered() {
-                                    paint_squircle(ui.painter(), row, 10.0, pal.hover);
+                                    paint_squircle(ui.painter(), row, CONTROL_RADIUS, pal.hover);
                                 }
                                 let (tx, ta) = if rtl {
                                     (row.right() - 14.0, egui::Align2::RIGHT_CENTER)
@@ -4601,7 +4959,7 @@ fn nav_item(ui: &mut egui::Ui, pal: &Palette, label: &str, active: bool, rtl: bo
         0.15,
     );
     if active {
-        paint_squircle(ui.painter(), rect, 12.0, pal.selected);
+        paint_squircle(ui.painter(), rect, CONTROL_RADIUS, pal.selected);
     } else if hover_t > 0.01 {
         let fill = egui::Color32::from_rgba_unmultiplied(
             pal.hover.r(),
@@ -4609,7 +4967,7 @@ fn nav_item(ui: &mut egui::Ui, pal: &Palette, label: &str, active: bool, rtl: bo
             pal.hover.b(),
             (pal.hover.a() as f32 * hover_t) as u8,
         );
-        paint_squircle(ui.painter(), rect, 12.0, fill);
+        paint_squircle(ui.painter(), rect, CONTROL_RADIUS, fill);
     }
     let press = press_scale(ui, &response);
     let text_rect = shrink_center(rect, press);
@@ -4686,7 +5044,7 @@ fn cds_button(
     paint_squircle_rect(
         ui.painter(),
         face,
-        14.0,
+        CONTROL_RADIUS,
         lerp_color(fill, fill_hover, hover_t),
         egui::Stroke::new(1.0_f32, stroke.unwrap_or(egui::Color32::TRANSPARENT)),
     );
@@ -4785,14 +5143,14 @@ fn app_tile(
     paint_squircle(
         ui.painter(),
         card.translate(egui::Vec2::new(0.0, 2.0 + lift)),
-        20.0,
+        BOX_RADIUS,
         egui::Color32::from_rgba_unmultiplied(0, 0, 0, pal.shadow_alpha),
     );
     let border = lerp_color(pal.border, pal.border_strong, hover_t);
     paint_squircle_rect(
         ui.painter(),
         card,
-        20.0,
+        BOX_RADIUS,
         pal.surface2,
         egui::Stroke::new(1.0_f32, border),
     );
@@ -4811,12 +5169,12 @@ fn app_tile(
     } else {
         icon_tint(pal, subtitle)
     };
-    paint_squircle(ui.painter(), icon_rect, 16.0, icon_fill);
+    paint_squircle(ui.painter(), icon_rect, CONTROL_RADIUS, icon_fill);
     if let Some(tex) = icon {
         // Real app icon, rounded to match the tile language. The
         // tinted square shows through transparent icon corners.
         egui::Image::new((tex.id(), icon_rect.size()))
-            .corner_radius(16)
+            .corner_radius(CONTROL_RADIUS as u8)
             .paint_at(ui, icon_rect);
     } else {
         let initial: String =
@@ -4869,8 +5227,6 @@ fn info_card(ui: &mut egui::Ui, pal: &Palette, title: &str, body: &str, rtl: boo
     squircle_card(
         ui,
         pal,
-        20.0,
-        egui::Margin::same(24),
         true,
         |ui| {
             ui.with_layout(
@@ -4896,14 +5252,18 @@ fn setting_row(
     rtl: bool,
     add_control: impl FnOnce(&mut egui::Ui),
 ) {
-    // Explicit rects, no nested layout tricks: the label column and
-    // the control column each get a fixed slice of the row width.
-    // The old with_layout + opposite-layout nesting let a long
-    // label/desc (Uyghur/Arabic) push the cursor past the trailing
-    // edge, and the control then rendered half outside the card.
+    // Every settings row is the same box as every other card in
+    // the app: BOX_RADIUS squircle, 1px hairline border, unified
+    // padding. Fill is surface1 because rows sit inside the
+    // surface2 settings modal / onboarding card. Explicit rects,
+    // no nested layout tricks: the label column and the control
+    // column each get a fixed slice of the inner width, so a long
+    // label/desc (Uyghur/Arabic) can never push the control
+    // outside the box.
     let width = ui.available_width();
-    let control_w = 300.0_f32.min(width * 0.58);
-    let label_w = (width - control_w - 24.0).max(80.0);
+    let inner_w = (width - ROW_MARGIN_X * 2.0).max(120.0);
+    let control_w = 300.0_f32.min(inner_w * 0.58);
+    let label_w = (inner_w - control_w - 24.0).max(80.0);
     let label_h = ui
         .painter()
         .layout(
@@ -4927,22 +5287,40 @@ fn setting_row(
             + 2.0
     });
     let text_h = label_h + desc_h;
-    let row_h = text_h.max(42.0);
+    let inner_h = text_h.max(42.0);
+    let row_h = inner_h + ROW_MARGIN_Y * 2.0;
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(width, row_h), egui::Sense::hover());
+    // Virtualize: rows outside the scroll viewport keep their
+    // allocated height (scrollbar stays exact) but skip painting,
+    // text layout and control construction entirely. Settings
+    // sections hold dozens of rows; painting all of them every
+    // frame was the scroll lag.
+    if !rect.intersects(ui.clip_rect().expand(120.0)) {
+        ui.add_space(12.0);
+        return;
+    }
+    paint_squircle_rect(
+        ui.painter(),
+        rect,
+        BOX_RADIUS,
+        pal.surface1,
+        egui::Stroke::new(1.0_f32, pal.border),
+    );
+    let inner = rect.shrink2(egui::Vec2::new(ROW_MARGIN_X, ROW_MARGIN_Y));
     let (label_rect, control_rect) = if rtl {
         (
             egui::Rect::from_min_size(
-                egui::pos2(rect.right() - label_w, rect.top()),
-                egui::Vec2::new(label_w, row_h),
+                egui::pos2(inner.right() - label_w, inner.top()),
+                egui::Vec2::new(label_w, inner_h),
             ),
-            egui::Rect::from_min_size(rect.left_top(), egui::Vec2::new(control_w, row_h)),
+            egui::Rect::from_min_size(inner.left_top(), egui::Vec2::new(control_w, inner_h)),
         )
     } else {
         (
-            egui::Rect::from_min_size(rect.left_top(), egui::Vec2::new(label_w, row_h)),
+            egui::Rect::from_min_size(inner.left_top(), egui::Vec2::new(label_w, inner_h)),
             egui::Rect::from_min_size(
-                egui::pos2(rect.right() - control_w, rect.top()),
-                egui::Vec2::new(control_w, row_h),
+                egui::pos2(inner.right() - control_w, inner.top()),
+                egui::Vec2::new(control_w, inner_h),
             ),
         )
     };
@@ -4955,7 +5333,7 @@ fn setting_row(
                 egui::Align::Min
             })),
     );
-    label_ui.add_space(((row_h - text_h) / 2.0).max(0.0));
+    label_ui.add_space(((inner_h - text_h) / 2.0).max(0.0));
     label_ui.spacing_mut().item_spacing.y = 2.0;
     wrap_label(
         &mut label_ui,
@@ -4968,7 +5346,7 @@ fn setting_row(
         );
     }
     // Control hugs the trailing edge, vertically centered, and can
-    // never paint outside control_rect's slice of the card.
+    // never paint outside control_rect's slice of the box.
     let control_layout = if rtl {
         egui::Layout::left_to_right(egui::Align::Center)
     } else {
@@ -4980,16 +5358,7 @@ fn setting_row(
             .layout(control_layout),
     );
     add_control(&mut control_ui);
-    ui.add_space(14.0);
-    let rect = ui.max_rect();
-    ui.painter().line_segment(
-        [
-            egui::pos2(rect.left(), ui.cursor().top()),
-            egui::pos2(rect.right(), ui.cursor().top()),
-        ],
-        egui::Stroke::new(1.0_f32, pal.border),
-    );
-    ui.add_space(14.0);
+    ui.add_space(12.0);
 }
 
 /// CDS-style switch: pill track, clay when on, white knob w/ shadow.
@@ -5161,10 +5530,10 @@ impl App {
                 paint_squircle(
                     ui.painter(),
                     rect.translate(egui::Vec2::new(0.0, 10.0)),
-                    24.0,
+                    BOX_RADIUS,
                     egui::Color32::from_rgba_unmultiplied(0, 0, 0, pal.shadow_alpha),
                 );
-                paint_squircle_rect(ui.painter(), rect, 24.0, pal.surface2, egui::Stroke::new(1.0_f32, pal.border));
+                paint_squircle_rect(ui.painter(), rect, BOX_RADIUS, pal.surface2, egui::Stroke::new(1.0_f32, pal.border));
                 let inner = rect.shrink2(egui::Vec2::new(44.0, 36.0));
                 let footer_y = inner.bottom() - 44.0;
                 let content_rect = egui::Rect::from_min_max(
@@ -5183,7 +5552,7 @@ impl App {
                     .show(&mut child, |ui| {
                         fixed_row(ui, rtl, 40.0, |ui| {
                             if let Some(logo) = &self.logo {
-                                ui.add(egui::Image::new((logo.id(), egui::Vec2::splat(36.0))).corner_radius(10));
+                                ui.add(egui::Image::new((logo.id(), egui::Vec2::splat(36.0))).corner_radius(CONTROL_RADIUS as u8));
                             }
                             ui.add_space(8.0);
                             ui.label(egui::RichText::new("DroidNest").font(serif(24.0)).color(pal.text));
@@ -5199,11 +5568,11 @@ impl App {
                                         egui::Vec2::new(ui.available_width(), 42.0),
                                         egui::Sense::click(),
                                     );
-                                    let fill = if selected { pal.control_hover } else { pal.surface2 };
+                                    let fill = if selected { pal.control_hover } else { pal.control };
                                     paint_squircle_rect(
                                         ui.painter(),
                                         row,
-                                        14.0,
+                                        CONTROL_RADIUS,
                                         fill,
                                         egui::Stroke::new(1.0_f32, if selected { pal.accent } else { pal.border }),
                                     );
@@ -5327,8 +5696,8 @@ impl App {
                                         ui.add_space(4.0);
                                         ui.add(
                                             egui::ProgressBar::new(pct as f32 / 100.0)
-                                                .desired_height(6.0)
-                                                .corner_radius(3),
+                                                .desired_height(8.0)
+                                                .corner_radius(4),
                                         );
                                         ui.add_space(8.0);
                                     }
@@ -5534,7 +5903,7 @@ fn apply_visuals(ctx: &egui::Context, kind: ThemeKind) {
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        widget.corner_radius = egui::CornerRadius::same(14);
+        widget.corner_radius = egui::CornerRadius::same(CONTROL_RADIUS as u8);
         widget.bg_stroke = egui::Stroke::new(1.0_f32, pal.border);
         widget.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
         widget.expansion = 0.0;
@@ -5560,8 +5929,8 @@ fn apply_visuals(ctx: &egui::Context, kind: ThemeKind) {
     );
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, pal.accent);
     visuals.hyperlink_color = pal.accent;
-    visuals.window_corner_radius = egui::CornerRadius::same(20);
-    visuals.menu_corner_radius = egui::CornerRadius::same(16);
+    visuals.window_corner_radius = egui::CornerRadius::same(BOX_RADIUS as u8);
+    visuals.menu_corner_radius = egui::CornerRadius::same(BOX_RADIUS as u8);
     visuals.window_stroke = egui::Stroke::new(1.0_f32, pal.border);
     visuals.window_shadow = egui::epaint::Shadow {
         offset: [0, 8],
@@ -5591,23 +5960,46 @@ fn apply_visuals(ctx: &egui::Context, kind: ThemeKind) {
     });
 }
 
+/// Texture options for icons shown far smaller than their source
+/// (512px logo in a 22pt title bar, app icons in tiles): plain
+/// LINEAR has mipmap_mode None, so the GPU minifies 512->~33px
+/// by sampling a 2x2 neighborhood — blurry/shimmery. Mipmaps make
+/// minification average the right level instead.
+fn icon_texture_options() -> egui::TextureOptions {
+    egui::TextureOptions {
+        mipmap_mode: Some(egui::TextureFilter::Linear),
+        ..egui::TextureOptions::LINEAR
+    }
+}
+
 fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let img = image::load_from_memory(assets_b64::logo_png()).ok()?;
-    let rgba = img.to_rgba8();
+    // Small-size logo variant: bold strokes, because the detailed
+    // twig-nest art turns to mush at title-bar size (22pt) no matter
+    // the filtering. Pre-downscale to 128px (covers 22-36pt at up to
+    // ~3.5x DPI) with Lanczos instead of letting the GPU minify 512.
+    let img = image::load_from_memory(assets_b64::logo_small_png()).ok()?;
+    let rgba = image::imageops::resize(
+        &img.to_rgba8(),
+        128,
+        128,
+        image::imageops::FilterType::Lanczos3,
+    );
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    Some(ctx.load_texture("droidnest-logo", color, egui::TextureOptions::LINEAR))
+    Some(ctx.load_texture("droidnest-logo", color, icon_texture_options()))
 }
 
 /// Window/taskbar/Alt-Tab icon: the W logo, not eframe's default "e".
 /// Without this, Windows shows eframe's built-in icon on the taskbar
 /// button and title bar even though the exe resource icon is correct.
 fn window_icon() -> Option<Arc<egui::IconData>> {
-    let img = image::load_from_memory(assets_b64::logo_png()).ok()?;
+    // Bold small-size variant at 128px: Windows downscales this to
+    // 16-48px for taskbar/title bar, where the detailed art is mush.
+    let img = image::load_from_memory(assets_b64::logo_small_png()).ok()?;
     let rgba = image::imageops::resize(
         &img.to_rgba8(),
-        256,
-        256,
+        128,
+        128,
         image::imageops::FilterType::Lanczos3,
     );
     Some(Arc::new(egui::IconData {
@@ -5622,13 +6014,13 @@ fn main() -> eframe::Result<()> {
     // Headless smoke / diagnostics: no window, no display needed.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("DroidNest v1.1.0 — Android (Play Store + root) on Windows / Linux / macOS");
+        println!("DroidNest v{} — Android (Play Store + root) on Windows / Linux / macOS", env!("CARGO_PKG_VERSION"));
         println!("Usage: DroidNest [--help] [--version] [--check-runtime]");
         println!("  --check-runtime  report runtime discovery and exit");
         return Ok(());
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("DroidNest 1.1.0 ({}/{})", platform::os_key(), platform::host_abi());
+        println!("DroidNest {} ({}/{})", env!("CARGO_PKG_VERSION"), platform::os_key(), platform::host_abi());
         return Ok(());
     }
     if args.iter().any(|a| a == "--check-runtime") {
@@ -5690,26 +6082,26 @@ mod tests {
     #[test]
     fn window_icon_is_w_logo() {
         let icon = window_icon().expect("logo.png must decode");
-        assert_eq!((icon.width, icon.height), (256, 256));
-        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert_eq!((icon.width, icon.height), (128, 128));
+        assert_eq!(icon.rgba.len(), 128 * 128 * 4);
         // Center pixel is the white W on dark background: mostly opaque,
         // and the image is not a solid block (the "e" default would still
         // pass size checks, so assert real contrast exists).
         let opaque = icon.rgba.chunks(4).filter(|p| p[3] > 200).count();
-        assert!(opaque > 256 * 256 / 2);
+        assert!(opaque > 128 * 128 / 2);
         let bright = icon
             .rgba
             .chunks(4)
             .filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200)
             .count();
-        assert!(bright > 1000, "white W strokes missing: {bright}");
+        assert!(bright > 500, "white W strokes missing: {bright}");
     }
 
     #[test]
     fn squircle_corners_are_bezier_and_fuller_than_circle() {
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::Vec2::new(200.0, 140.0));
         let pts = squircle_points(rect, 20.0);
-        assert_eq!(pts.len(), 52);
+        assert_eq!(pts.len(), 32); // 4 corners x 8 samples (7 segments)
         // All points inside the rect.
         for p in &pts {
             assert!(rect.expand(0.01).contains(*p), "{p:?}");
@@ -5719,12 +6111,11 @@ mod tests {
         let top: Vec<_> = pts.iter().filter(|p| p.y == 0.0).collect();
         let max_top_x = top.iter().map(|p| p.x).fold(0.0f32, f32::max);
         assert!((max_top_x - (200.0 - 20.0 * 1.528665)).abs() < 0.01 || max_top_x > 160.0);
-        // Curve midpoint (TR corner, segment 6 of 12) sits at the
-        // circle's diagonal inset, flanks fuller: point at t=0.25
-        // is closer to the corner than the circular arc there.
-        let mid = pts[6];
+        // Near-midpoint of TR corner (t=3/7) sits near the
+        // circle's diagonal inset.
+        let mid = pts[3];
         let inset = (200.0 - mid.x + mid.y) / 2.0;
-        assert!((inset - 20.0 * (1.0 - std::f32::consts::FRAC_1_SQRT_2)).abs() < 0.6, "{mid:?}");
+        assert!((inset - 20.0 * (1.0 - std::f32::consts::FRAC_1_SQRT_2)).abs() < 1.6, "{mid:?}");
         // Small rect clamps instead of inverting.
         let small = squircle_points(
             egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::Vec2::new(30.0, 24.0)),
@@ -5749,5 +6140,27 @@ mod tests {
         // Manual overrides the clock.
         assert_eq!(theme_kind(false, true, 12), ThemeKind::Dark);
         assert_eq!(theme_kind(false, false, 23), ThemeKind::Warm);
+    }
+
+    #[test]
+    fn log_dedup_merges_consecutive() {
+        let mut d = LogDedup::default();
+        assert!(matches!(d.push("clash 7890"), LogPush::Append { ended_streak: None }));
+        assert!(matches!(d.push("clash 7890"), LogPush::Merge(2)));
+        assert!(matches!(d.push("clash 7890"), LogPush::Merge(3)));
+        match d.push("other") {
+            LogPush::Append { ended_streak: Some((prev, n)) } => {
+                assert_eq!(prev, "clash 7890");
+                assert_eq!(n, 3);
+            }
+            _ => panic!("expected streak end"),
+        }
+        // Non-consecutive repeats are new lines, no streak.
+        assert!(matches!(d.push("clash 7890"), LogPush::Append { ended_streak: None }));
+        // Sweep keys ignore pids/coordinates.
+        assert_eq!(
+            sweep_action_key("moved pid 22556 from (1170,-585) to (1170,0)"),
+            sweep_action_key("moved pid 999 from (619,-630) to (619,0)")
+        );
     }
 }

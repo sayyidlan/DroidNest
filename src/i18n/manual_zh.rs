@@ -14,9 +14,10 @@ pub static MANUAL: &[(&str, &str)] = &[
          方式 A（推荐）：第一次打开走引导，选好语言后在「安卓运行时」那一步点「下载运行时」。下载支持断点续传，\
          中途关掉再打开会接着下；下完自动校验完整性、解压、展开系统镜像，全程不用你管。\n\n\
          方式 B：手动把 runtime.zip 或解压好的 runtime 文件夹放到 DroidNest 程序同一层，再点「重新检测」。\
+         运行时文件夹找到后会被记住，之后挪动程序也不会丢；也可以在设置 → 运行时与环境 → 运行时位置里自己选。\
          已经装过旧版 DroidNest 的不用准备：旧运行时和安卓数据会被自动找到并共用，已装应用不用重装。\n\n\
          首次部署要几分钟（解压 + 展开 3 GB 系统镜像），这是正常的一次性成本。之后每次开机大约一分钟内。\n\n\
-         Linux / macOS：Windows 的运行时包在那边跑不了（模拟器二进制不同），应用内下载会改下 Google 官方的模拟器、platform-tools 和对应架构的系统镜像（约 1.9 GB），组装成同样的 runtime 文件夹。Linux 需要 KVM：你要有 /dev/kvm 的读写权限（一般是 sudo usermod -aG kvm $USER 后重新登录）。苹果芯片 Mac 跑 arm64 镜像，Intel Mac 和 Linux 电脑跑 x86_64 镜像。设置和安卓数据在 ~/.config/windroid（Linux）或 ~/Library/Application Support/DroidNest（macOS）。",
+         Linux / macOS：Windows 的运行时包在那边跑不了（模拟器二进制不同），应用内下载会改下 Google 官方的模拟器、platform-tools 和对应架构的系统镜像（约 1.9 GB），组装成同样的 runtime 文件夹。Linux 需要 KVM：你要有 /dev/kvm 的读写权限（一般是 sudo usermod -aG kvm $USER 后重新登录）。苹果芯片 Mac 跑 arm64 镜像，Intel Mac 和 Linux 电脑跑 x86_64 镜像。设置和安卓数据在 ~/.config/droidnest（Linux）或 ~/Library/Application Support/DroidNest（macOS）。",
     ),
     (
         "3. 日常使用",
@@ -76,7 +77,7 @@ pub static MANUAL: &[(&str, &str)] = &[
         "9. 常见问题：开机与连接",
         "一直「启动中」：第一次开机要展开镜像和初始化数据，几分钟正常。超过十分钟没好，打开日志看最后几行，把日志发给作者。\n\n\
          adb 显示 offline / 未授权：多半是旧快照里的授权状态。DroidNest 开机前已自动准备好授权，正常不会弹「允许 USB 调试」——\
-         那个框在模拟器里根本不会出现，不用去找。反复 offline 就停掉运行时重新启动；还不行就清空安卓数据（删 %APPDATA%\\windroid\\avd）再开，应用需要重装。\n\n\
+         那个框在模拟器里根本不会出现，不用去找。反复 offline 就停掉运行时重新启动；还不行就清空安卓数据（删 %APPDATA%\\DroidNest\\avd）再开，应用需要重装。\n\n\
          提示模拟器已在运行 / 同一 AVD：旧进程没退干净。关掉 DroidNest，等几秒再开；或在任务管理器结束 emulator.exe、qemu-system-x86_64.exe、adb.exe。不要和旧版 DroidNest 同时开，两个共用同一份安卓数据会打架。\n\n\
          窗口跑到屏幕外或顶到最上层：DroidNest 会自动把模拟器窗口拉回屏幕内并取消置顶。想让它开机先藏起来，开设置里的「模拟器窗口最小化启动」。",
     ),
@@ -90,14 +91,14 @@ pub static MANUAL: &[(&str, &str)] = &[
     ),
     (
         "11. 数据与目录",
-        "安卓数据（已装应用、账号、文件）在 %APPDATA%\\windroid\\avd，设置在同目录 rust-settings.json，\
-         模拟器原始日志在 %APPDATA%\\windroid\\rust-emulator.log。运行时在 DroidNest.exe 同层的 runtime 文件夹。\n\n\
+        "安卓数据（已装应用、账号、文件）在 %APPDATA%\\DroidNest\\avd，设置在同目录 rust-settings.json，\
+         模拟器原始日志在 %APPDATA%\\DroidNest\\emulator.log。运行时在 DroidNest.exe 同层的 runtime 文件夹。\n\n\
          备份：复制 avd 文件夹就是备份全部安卓数据。换电脑：把 DroidNest.exe、runtime 文件夹和 avd 文件夹一起拷过去即可。\n\n\
-         卸载：删掉 DroidNest.exe 和 runtime 文件夹；想连安卓数据一起清，删 %APPDATA%\\windroid。没有注册表残留，没有后台服务。",
+         卸载：删掉 DroidNest.exe 和 runtime 文件夹；想连安卓数据一起清，删 %APPDATA%\\DroidNest。没有注册表残留，没有后台服务。",
     ),
     (
         "12. 获取帮助",
-        "反馈问题时附上日志最有用：主界面右下角「日志」打开后截图，或把 %APPDATA%\\windroid\\rust-emulator.log 发出来。\
+        "反馈问题时附上日志最有用：主界面右下角「日志」打开后截图，或把 %APPDATA%\\DroidNest\\emulator.log 发出来。\
          说清三件事：你点了什么、看到了什么、期望什么。\n\n\
          渠道：官网 windroid.us.ci、GitHub 仓库 sayyidlan/WinDroid 的 Issues、Discord 社区（官网页脚有链接）。\
          DroidNest 开源免费、无广告，作者业余时间维护，回复可能慢一点。",

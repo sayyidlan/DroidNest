@@ -15,9 +15,10 @@ pub static MANUAL: &[(&str, &str)] = &[
          Option A (recommended): on first launch, pick your language, then press Download runtime on the Android runtime step. \
          The download is resumable — close it mid-way and it continues where it stopped. When done it verifies integrity, unpacks and expands the system image by itself.\n\n\
          Option B: put runtime.zip, or an unpacked runtime folder, next to the DroidNest executable and press Check again. \
+         The runtime folder is remembered once found, so moving the executable later never loses it; you can also choose it yourself in Settings → Runtime & environment → Runtime location. \
          Coming from the old DroidNest? Nothing to prepare: the old runtime and Android data are found and reused automatically, installed apps carry over.\n\n\
          First setup takes a few minutes (unpacking + expanding a 3 GB system image). That is a one-time cost; later boots take under a minute.\n\n\
-         Linux / macOS: the Windows runtime package cannot run there (different emulator binaries), so the in-app download fetches Google's official emulator, platform-tools and system image for your machine instead (about 1.9 GB) and assembles the same runtime folder. Linux needs KVM: you must have read/write access to /dev/kvm (usually: sudo usermod -aG kvm $USER, then log in again). Apple Silicon Macs run the arm64 image, Intel Macs and Linux PCs the x86_64 image. Settings and Android data live in ~/.config/windroid (Linux) or ~/Library/Application Support/DroidNest (macOS).",
+         Linux / macOS: the Windows runtime package cannot run there (different emulator binaries), so the in-app download fetches Google's official emulator, platform-tools and system image for your machine instead (about 1.9 GB) and assembles the same runtime folder. Linux needs KVM: you must have read/write access to /dev/kvm (usually: sudo usermod -aG kvm $USER, then log in again). Apple Silicon Macs run the arm64 image, Intel Macs and Linux PCs the x86_64 image. Settings and Android data live in ~/.config/droidnest (Linux) or ~/Library/Application Support/DroidNest (macOS).",
     ),
     (
         "3. Everyday use",
@@ -77,7 +78,7 @@ pub static MANUAL: &[(&str, &str)] = &[
         "9. Troubleshooting: boot and connection",
         "Stuck on Starting: first boot expands the image and initializes data, a few minutes is normal. Over ten minutes, open the log, read the last lines, and send them to the author.\n\n\
          adb shows offline / unauthorized: usually stale authorization state from an old snapshot. DroidNest prepares authorization before boot, so the Allow USB debugging dialog never appears in the emulator — do not go looking for it. \
-         Persistent offline: stop the runtime and start again; last resort, delete %APPDATA%\\windroid\\avd for fresh Android data (apps need reinstalling).\n\n\
+         Persistent offline: stop the runtime and start again; last resort, delete %APPDATA%\\DroidNest\\avd for fresh Android data (apps need reinstalling).\n\n\
          Emulator already running / same AVD: an old process did not exit. Close DroidNest, wait a few seconds, reopen; or end emulator.exe, qemu-system-x86_64.exe and adb.exe in Task Manager. Never run the old DroidNest at the same time — both share one Android data set and will fight.\n\n\
          Window off-screen or always on top: DroidNest pulls the emulator window back on-screen and clears topmost automatically. To keep it hidden at boot, enable Start emulator minimized in Settings.",
     ),
@@ -90,14 +91,14 @@ pub static MANUAL: &[(&str, &str)] = &[
     ),
     (
         "11. Data and folders",
-        "Android data (installed apps, accounts, files) lives in %APPDATA%\\windroid\\avd, settings in rust-settings.json beside it, \
-         and the raw emulator log in %APPDATA%\\windroid\\rust-emulator.log. The runtime sits in the runtime folder next to DroidNest.exe.\n\n\
+        "Android data (installed apps, accounts, files) lives in %APPDATA%\\DroidNest\\avd, settings in rust-settings.json beside it, \
+         and the raw emulator log in %APPDATA%\\DroidNest\\emulator.log. The runtime sits in the runtime folder next to DroidNest.exe.\n\n\
          Backup: copy the avd folder and you have backed up all Android data. Moving PCs: copy DroidNest.exe, the runtime folder and the avd folder together.\n\n\
-         Uninstall: delete DroidNest.exe and the runtime folder; delete %APPDATA%\\windroid to remove Android data too. No registry leftovers, no background service.",
+         Uninstall: delete DroidNest.exe and the runtime folder; delete %APPDATA%\\DroidNest to remove Android data too. No registry leftovers, no background service.",
     ),
     (
         "12. Getting help",
-        "Logs make reports useful: open Log at the bottom right and screenshot it, or send %APPDATA%\\windroid\\rust-emulator.log. \
+        "Logs make reports useful: open Log at the bottom right and screenshot it, or send %APPDATA%\\DroidNest\\emulator.log. \
          Say three things: what you clicked, what you saw, what you expected.\n\n\
          Channels: the website windroid.us.ci, GitHub Issues on sayyidlan/WinDroid, and the Discord community (link in the website footer). \
          DroidNest is open source, free and ad-free, maintained in the author's spare time — replies may take a while.",

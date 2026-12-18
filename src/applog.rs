@@ -1,8 +1,8 @@
 //! Persistent app log: every UI log line is appended to
-//! `%APPDATA%\windroid\windroid.log` so diagnostics survive
+//! `%APPDATA%\DroidNest\droidnest.log` so diagnostics survive
 //! closing the app (the in-UI log panel is memory-only and a
 //! green-blocks report once died with the window). Rotates at
-//! ~2 MB: current file becomes `windroid.log.1`, fresh file
+//! ~2 MB: current file becomes `droidnest.log.1`, fresh file
 //! starts; only one generation is kept.
 
 use std::io::Write;
@@ -14,7 +14,17 @@ const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static LOCK: Mutex<()> = Mutex::new(());
 
 pub fn log_path() -> PathBuf {
-    crate::settings::data_dir().join("windroid.log")
+    let dir = crate::settings::data_dir();
+    let new = dir.join("droidnest.log");
+    let old = dir.join("droidnest.log");
+    if !new.exists() && old.is_file() {
+        let _ = std::fs::rename(&old, &new);
+        let old1 = dir.join("droidnest.log.1");
+        if old1.is_file() {
+            let _ = std::fs::rename(&old1, dir.join("droidnest.log.1"));
+        }
+    }
+    new
 }
 
 /// Append one line (timestamped). Never panics, never blocks the
@@ -49,10 +59,10 @@ mod tests {
 
     #[test]
     fn append_and_rotate() {
-        let dir = std::env::temp_dir().join("windroid-applog-test");
+        let dir = std::env::temp_dir().join("droidnest-applog-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("windroid.log");
+        let path = dir.join("droidnest.log");
         append_to(&path, "camera_mode=1 -camera-back webcam0", 1024);
         append_to(&path, "second line", 1024);
         let text = std::fs::read_to_string(&path).unwrap();
@@ -61,7 +71,7 @@ mod tests {
         // Oversized file rotates to .log.1 and starts fresh.
         append_to(&path, &"x".repeat(2048), 1024);
         append_to(&path, "after rotate", 1024);
-        let rotated = std::fs::read_to_string(dir.join("windroid.log.1")).unwrap();
+        let rotated = std::fs::read_to_string(dir.join("droidnest.log.1")).unwrap();
         assert!(rotated.contains("camera_mode=1"));
         let fresh = std::fs::read_to_string(&path).unwrap();
         assert!(fresh.contains("after rotate"));

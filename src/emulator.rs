@@ -254,6 +254,12 @@ pub fn build_args(
         "-skin".into(),
         format!("{w}x{h}"),
     ];
+    // NOTE: no window-position flag here. Emulator 37.4.2.0 has
+    // no such option ("unknown option: -window-position", exit 1,
+    // verified on real Windows 2026-12-18; official command-line
+    // docs list no window position option either). The window is
+    // moved to the saved/clamped spot by the winfix sweep as soon
+    // as it appears instead.
     // Snapshot rules (Electron build, learned the hard way):
     // - Only pass -snapshot when one really exists, else qemu waits forever
     //   for memory state that isn't there.
@@ -845,6 +851,23 @@ mod tests {
         let args = build_args(&s, "host", false, false, None);
         for needle in ["-avd", "droidnest", "-no-boot-anim", "-gpu", "host", "-skin", "1080x1920"] {
             assert!(args.iter().any(|a| a == needle), "missing {needle}");
+        }
+    }
+
+    #[test]
+    fn args_have_no_unsupported_window_flag() {
+        // Regression: emulator 37.4.2.0 rejects -window-position
+        // (and has no -window-pos) with exit 1, killing every GPU
+        // fallback. Window placement is the winfix sweep's job.
+        let mut s = Settings::default();
+        s.emu_window_x = Some(100);
+        s.emu_window_y = Some(100);
+        for gpu in ["host", "angle_indirect", "swangle", "software"] {
+            let args = build_args(&s, gpu, false, false, None);
+            assert!(
+                !args.iter().any(|a| a.starts_with("-window")),
+                "unsupported window flag in args for {gpu}: {args:?}"
+            );
         }
     }
 

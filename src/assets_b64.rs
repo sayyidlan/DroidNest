@@ -70,6 +70,7 @@ asset!(font_sans, "assets_data/font_sans.b64");
 asset!(serif_latin, "assets_data/serif_latin.b64");
 asset!(serif_sc, "assets_data/serif_sc.b64");
 asset!(logo_png, "assets_data/logo.b64");
+asset!(logo_small_png, "assets_data/logo_small.b64");
 
 #[cfg(test)]
 mod tests {
@@ -93,5 +94,7 @@ mod tests {
         assert_eq!(font().len(), 2_305_096);
         assert_eq!(&logo_png()[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(logo_png().len(), 93_621);
+        assert_eq!(&logo_small_png()[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(logo_small_png().len(), 28_677);
     }
 }

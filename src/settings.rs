@@ -70,9 +70,51 @@ pub struct Settings {
     /// Lawnchair auto-install already done once.
     #[serde(default)]
     pub lawnchair_done: bool,
+    /// Built-in Rime IME (Trime + full rime-ice): install and
+    /// set as default keyboard on first boot. On by default so
+    /// every user can type Chinese out of the box.
+    #[serde(default = "default_true")]
+    pub ime_enabled: bool,
+    /// Rime IME first-boot setup already done once (after this,
+    /// a user switching keyboards is never overridden).
+    #[serde(default)]
+    pub ime_done: bool,
+    /// Trime storage mode preset to app-specific so its
+    /// first-run wizard never blocks typing. Separate from
+    /// ime_done: builds before the wizard fix set ime_done
+    /// while Trime still blocked on Step 1, so those installs
+    /// must run setup once more (idempotent fast path).
+    #[serde(default)]
+    pub ime_storage_preset_done: bool,
+    /// Prefs preset v2 (atomic + validated XML, crash-checked).
+    /// The v1 preset could write a corrupt prefs file
+    /// (DN_EXIT marker after </map>) and still mark setup
+    /// done, crashing Trime on open; those installs must run
+    /// setup once more so the file is repaired in place.
+    #[serde(default)]
+    pub ime_preset_v2_done: bool,
+    /// Preset v3: external-tree ownership fix (shell-owned
+    /// /data/media/0/Android/data/com.osfans.trime made Trime
+    /// exit(10) on write) + Trime-scoped crash verify. Older
+    /// installs must run setup once more to heal ownership.
+    #[serde(default)]
+    pub ime_preset_v3_done: bool,
     /// Custom runtime download URL; empty = official GitHub Release.
     #[serde(default)]
     pub runtime_url: String,
+    /// Runtime root folder, remembered from the last successful
+    /// discovery or chosen manually in Settings. Tried first on
+    /// the next launch, so moving the exe no longer loses the
+    /// runtime. Empty = not recorded yet.
+    #[serde(default)]
+    pub runtime_path: String,
+    /// Last emulator window position (physical pixels, top-left)
+    /// as left by the user; restored by the window sweep on the
+    /// next boot, clamped into the work area. None = never seen.
+    #[serde(default)]
+    pub emu_window_x: Option<i32>,
+    #[serde(default)]
+    pub emu_window_y: Option<i32>,
     /// Check GitHub Releases for a newer DroidNest on startup.
     #[serde(default = "default_true")]
     pub auto_update: bool,
@@ -176,7 +218,15 @@ impl Default for Settings {
             magisk: false,
             install_lawnchair: true,
             lawnchair_done: false,
+            ime_enabled: true,
+            ime_done: false,
+            ime_storage_preset_done: false,
+            ime_preset_v2_done: false,
+            ime_preset_v3_done: false,
             runtime_url: String::new(),
+            runtime_path: String::new(),
+            emu_window_x: None,
+            emu_window_y: None,
             auto_update: true,
             shared_folder: true,
             mic_input: true,

@@ -14,15 +14,15 @@
 #   SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
 #     ./scripts/build-macos.sh
 #   SIGN_IDENTITY="Developer ID Application: ..." NOTARIZE=1 \
-#     NOTARY_PROFILE=windroid-notary ./scripts/build-macos.sh
+#     NOTARY_PROFILE=droidnest-notary ./scripts/build-macos.sh
 #   # NOTARY_PROFILE is a keychain profile created once with:
-#   #   xcrun notarytool store-credentials windroid-notary \
+#   #   xcrun notarytool store-credentials droidnest-notary \
 #   #     --apple-id you@example.com --team-id TEAMID --password <app-specific-password>
 #   # Alternatively set APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD.
 #
 # Other env:
 #   VERSION                  override version (default: parsed from Cargo.toml)
-#   BUNDLE_ID                default io.github.sayyidlan.windroid
+#   BUNDLE_ID                default io.github.sayyidlan.droidnest
 #   MACOSX_DEPLOYMENT_TARGET default 11.0 (first release with Apple Silicon)
 #   ENTITLEMENTS             path to an entitlements plist (optional)
 #   SKIP_PACKAGE=1           only cargo build, no .app / archives

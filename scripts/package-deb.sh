@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Package DroidNest as a Debian/Ubuntu .deb (amd64).
-# Output: dist/DroidNest_1.1.0_amd64.deb
+# Output: dist/DroidNest_1.1.1_amd64.deb
 # Uses the release binary if present, else builds it.
 # The Android runtime is NOT in the package: first launch downloads
 # Google's official components into ~/.config/droidnest/runtime
@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION=1.1.0
+VERSION=1.1.1
 BIN=target/x86_64-unknown-linux-gnu/release/DroidNest
 if [ ! -x "$BIN" ]; then
   cargo build --release --target x86_64-unknown-linux-gnu

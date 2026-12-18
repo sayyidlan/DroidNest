@@ -149,6 +149,7 @@ strings_struct! {
     drop_title, drop_sub, choose_apk, install_tip, drop_overlay,
     search_settings, sec_runtime, sec_performance, sec_display, sec_lab,
     runtime_status, runtime_location, runtime_not_found,
+    runtime_path_desc, runtime_choose_folder, runtime_path_invalid,
     emu_minimized, emu_minimized_desc,
     gpu_render, gpu_desc, memory, memory_desc, cores, cores_suffix,
     resolution, resolution_desc, max_font, max_font_desc,
@@ -180,6 +181,7 @@ mod app_names;
 mod data_a;
 mod data_b;
 mod data_c;
+pub mod ime;
 pub mod lab;
 mod lab_a;
 mod lab_b;
@@ -190,6 +192,7 @@ mod log_b;
 mod log_c;
 
 pub use app_names::{known_app_label, locale_candidates};
+pub use ime::{ime_log, ime_strings, ImeStrings};
 pub use lab::{lab_log, lab_strings, LabStrings};
 pub use log::{fill as log_fill, log as log_strings, set_current as set_log_language};
 
@@ -286,6 +289,9 @@ fn en() -> RawStrings {
         runtime_status: "Runtime status",
         runtime_location: "Runtime location",
         runtime_not_found: "Not found (download it, or put runtime.zip next to the exe)",
+        runtime_path_desc: "Choose the runtime folder manually; it is remembered and used first next time",
+        runtime_choose_folder: "Choose folder",
+        runtime_path_invalid: "That folder is not a valid runtime (emulator, platform-tools and system-images required)",
         emu_minimized: "Start emulator minimized",
         emu_minimized_desc: "The emulator window starts minimized; clicking an app or Home brings it up",
         gpu_render: "GPU rendering",
@@ -415,6 +421,9 @@ fn zh() -> RawStrings {
         runtime_status: "运行时状态",
         runtime_location: "运行时位置",
         runtime_not_found: "未找到（可下载，或把 runtime.zip 放到 exe 同一层）",
+        runtime_path_desc: "手动选择运行时文件夹，会记住并在下次优先使用",
+        runtime_choose_folder: "选择文件夹",
+        runtime_path_invalid: "这个文件夹不是有效的运行时（需要 emulator、platform-tools 和 system-images）",
         emu_minimized: "模拟器窗口最小化启动",
         emu_minimized_desc: "开机后模拟器窗口先最小化，点应用或主屏幕时再打开",
         gpu_render: "GPU 渲染",

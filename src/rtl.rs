@@ -280,7 +280,7 @@ pub fn visual(text: &str, base_rtl: bool) -> String {
     }
     // Neutral runs take the surrounding kind when both sides agree,
     // otherwise the paragraph base direction (UAX #9 N1/N2 lite).
-    // This keeps the space between "WinDroid" and following Arabic
+    // This keeps the space between "DroidNest" and following Arabic
     // between them visually instead of glued to the wrong side.
     let base = if base_rtl { RunKind::Rtl } else { RunKind::Ltr };
     for i in 0..runs.len() {
@@ -377,7 +377,7 @@ mod tests {
 
     #[test]
     fn latin_unchanged() {
-        assert_eq!(visual("WinDroid v1.0.0", false), "WinDroid v1.0.0");
+        assert_eq!(visual("DroidNest v1.0.0", false), "DroidNest v1.0.0");
         assert_eq!(visual("Привет", true), "Привет");
     }
 

@@ -45,24 +45,38 @@ pub struct SweepReport {
     pub actions: Vec<String>,
     /// Minimized-start was applied this sweep.
     pub minimized: bool,
+    /// Main emulator window top-left (physical pixels), reported
+    /// only while the window sits fully inside the work area, so
+    /// the caller can persist where the user left it without
+    /// recording off-screen boot transients.
+    pub emu_pos: Option<(i32, i32)>,
+    /// Initial placement was applied (or already correct) this
+    /// sweep; caller disarms placement once true.
+    pub placed: bool,
 }
 
 /// Window-manners sweep: clear topmost, clamp on-screen, optional
 /// minimized start. Never touches z-order otherwise — the emulator
 /// window is the Android screen and stays where the user puts it.
 /// `minimize` = apply the minimized-start escape hatch (caller arms
-/// it once per boot).
+/// it once per boot). `place` = initial placement target: the
+/// user's saved position (None inside = center it), applied the
+/// first sweep the main window appears — the emulator has no
+/// window-position command-line option (37.4.2.0 rejects it), so
+/// placement happens here, immediately on spawn. Caller passes
+/// Some(..) until report.placed, then None.
 pub fn sweep_emulator_windows(
     runtime_root: Option<&Path>,
     minimize: bool,
+    place: Option<Option<(i32, i32)>>,
 ) -> SweepReport {
     #[cfg(windows)]
     {
-        imp::sweep(runtime_root, minimize)
+        imp::sweep(runtime_root, minimize, place)
     }
     #[cfg(not(windows))]
     {
-        let _ = (runtime_root, minimize);
+        let _ = (runtime_root, minimize, place);
         SweepReport::default()
     }
 }
@@ -192,7 +206,7 @@ pub fn place_rect(
 
 #[cfg(windows)]
 mod imp {
-    use super::{clamp_rect, is_emulator_exe_name, is_emulator_title, SweepReport};
+    use super::{clamp_rect, is_emulator_exe_name, is_emulator_title, place_rect, SweepReport};
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::path::Path;
@@ -258,6 +272,12 @@ mod imp {
         fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> Bool;
         fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Hwnd;
         fn GetMonitorInfoW(monitor: Hwnd, info: *mut MonitorInfo) -> Bool;
+        fn SystemParametersInfoW(
+            action: u32,
+            param: u32,
+            pv_param: *mut core::ffi::c_void,
+            win_ini: u32,
+        ) -> Bool;
     }
 
     #[link(name = "kernel32")]
@@ -441,6 +461,7 @@ mod imp {
     pub fn sweep(
         _runtime_root: Option<&Path>,
         minimize: bool,
+        place: Option<Option<(i32, i32)>>,
     ) -> SweepReport {
         let mut report = SweepReport::default();
         let windows = all_windows();
@@ -492,15 +513,36 @@ mod imp {
                 }
             }
 
-            // 2) Position: clamp fully into the work area if partly
+            // 2) Position: initial placement first (saved spot
+            //    clamped with the real window size, else centered),
+            //    applied as soon as the main window appears; after
+            //    that, clamp fully into the work area if partly
             //    off-screen, smallest move, z-order untouched.
             if let (Some(rect), Some(work)) =
                 (window_rect(win.hwnd), work_area(win.hwnd))
             {
-                let (x, y) = clamp_rect(
-                    (work.left, work.top, work.right, work.bottom),
-                    (rect.left, rect.top, rect.right, rect.bottom),
-                );
+                let work_t = (work.left, work.top, work.right, work.bottom);
+                let (x, y) = match (place, is_main_emu) {
+                    (Some(saved), true) => {
+                        report.placed = true;
+                        match saved {
+                            Some((sx, sy)) => clamp_rect(
+                                work_t,
+                                (sx, sy, sx + (rect.right - rect.left), sy + (rect.bottom - rect.top)),
+                            ),
+                            None => place_rect(
+                                work_t,
+                                rect.right - rect.left,
+                                rect.bottom - rect.top,
+                                None,
+                            ),
+                        }
+                    }
+                    _ => clamp_rect(
+                        work_t,
+                        (rect.left, rect.top, rect.right, rect.bottom),
+                    ),
+                };
                 if x != rect.left || y != rect.top {
                     unsafe {
                         SetWindowPos(
@@ -536,6 +578,10 @@ mod imp {
                             &y.to_string(),
                         ),
                     );
+                } else if is_main_emu {
+                    // Fully inside the work area: this is where
+                    // the user left it — report for persistence.
+                    report.emu_pos = Some((rect.left, rect.top));
                 }
             }
         }
@@ -671,9 +717,10 @@ mod tests {
 
     #[test]
     fn title_matcher() {
+        assert!(is_emulator_title("Android Emulator - droidnest:5554"));
         assert!(is_emulator_title("Android Emulator - windroid:5554"));
         assert!(is_emulator_title("Android Emulator - Pixel_8:5554"));
-        assert!(is_emulator_title("Extended Controls - windroid:5554"));
+        assert!(is_emulator_title("Extended Controls - droidnest:5554"));
         assert!(!is_emulator_title("DroidNest"));
         assert!(!is_emulator_title(""));
     }

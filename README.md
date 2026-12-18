@@ -20,20 +20,19 @@
 
 Android with Play Store and root — on Windows, Linux and macOS.
 Formerly WinDroid — renamed to DroidNest because it is no longer
-Windows-only. Website: https://droidnest.us.ci/ (the GitHub repo
-rename is in progress; old links redirect).
+Windows-only. Website: https://droidnest.us.ci/.
 A single native executable, no Electron, no webview. UI is
 egui/eframe with a warm editorial theme (暖阳 light / 深夜 dark,
 auto-switching by time of day).
 
-## Download (v1.1.0)
+## Download (v1.1.1)
 
 Get it from [GitHub Releases](https://github.com/sayyidlan/DroidNest/releases)
-(tag `v1.1.0`):
+(tag `v1.1.1`):
 
-- Windows: [`DroidNest.exe`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest.exe) (~10 MB) + [`runtime.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.0.0/runtime.zip) (~1.36 GB Android runtime, unchanged since v1.0.0; the app/installer fetch it automatically)
-- Linux x86_64: [`DroidNest_1.1.0_amd64.deb`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest_1.1.0_amd64.deb) (Debian/Ubuntu) or [`DroidNest-v1.1.0-linux-x86_64.tar.gz`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest-v1.1.0-linux-x86_64.tar.gz) (any distro) or [`DroidNest-1.1.0-x86_64.AppImage`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest-1.1.0-x86_64.AppImage) (AppImage, no install)
-- macOS (Apple Silicon + Intel): [`DroidNest-1.1.0-macos-universal.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest-1.1.0-macos-universal.zip)
+- Windows: [`DroidNest.exe`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest.exe) (~10 MB) + [`runtime.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/runtime.zip) (~1.49 GB Android runtime, now with the built-in Chinese keyboard; the app/installer fetch it automatically)
+- Linux x86_64: [`DroidNest_1.1.1_amd64.deb`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest_1.1.1_amd64.deb) (Debian/Ubuntu) or [`DroidNest-v1.1.1-linux-x86_64.tar.gz`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-v1.1.1-linux-x86_64.tar.gz) (any distro) or [`DroidNest-1.1.1-x86_64.AppImage`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-1.1.1-x86_64.AppImage) (AppImage, no install)
+- macOS (Apple Silicon + Intel): [`DroidNest-1.1.1-macos-universal.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-1.1.1-macos-universal.zip)
   (universal `.app`; arm64/x86_64 packages also on the release page)
 
 Website: https://droidnest.us.ci/ · Community: https://discord.gg/Qmt93kEBf
@@ -57,20 +56,20 @@ download the runtime on first run — then run `DroidNest.exe`.
 Debian/Ubuntu:
 
 ```sh
-sudo apt install ./DroidNest_1.1.0_amd64.deb
+sudo apt install ./DroidNest_1.1.1_amd64.deb
 ```
 
 Any distro (AppImage, no install):
 
 ```sh
-chmod +x DroidNest-1.1.0-x86_64.AppImage
-./DroidNest-1.1.0-x86_64.AppImage
+chmod +x DroidNest-1.1.1-x86_64.AppImage
+./DroidNest-1.1.1-x86_64.AppImage
 ```
 
 Any distro (tarball):
 
 ```sh
-tar -xzf DroidNest-v1.1.0-linux-x86_64.tar.gz
+tar -xzf DroidNest-v1.1.1-linux-x86_64.tar.gz
 cd DroidNest-linux-x86_64 && ./install.sh   # or just run ./DroidNest
 ```
 
@@ -85,7 +84,7 @@ official emulator + platform-tools + Android 14 Play system image
 
 ### macOS
 
-Download `DroidNest-1.1.0-macos-universal.zip`, unzip and drag
+Download `DroidNest-1.1.1-macos-universal.zip`, unzip and drag
 `DroidNest.app` to Applications (Apple Silicon and Intel both
 supported). The app is ad-hoc signed, not notarized, so the first
 launch needs right-click → Open (Gatekeeper). Runtime download works
@@ -98,6 +97,12 @@ the same as Linux. Settings/Android data:
 - **Play Store by default** — Android 14 Google Play image; sign in and
   install apps normally. A Lab switch flips back to plain AOSP.
 - **Magisk root, one click** — automatic patching, reversible toggle.
+- **Chinese input built in** — Trime （同文） with the full rime-ice
+  （雾凇拼音） dictionary, installed and set as the default keyboard on
+  first start, with 雾凇拼音 already enabled as the default schema —
+  no setup wizard, no manual language adding; update it any time in
+  Settings. First keyboard open compiles the dictionary and may take
+  a minute.
 - **Lab** — Google environment switch, Magisk, shared folder, audio,
   driver options, clipboard/notification sync, backup/restore, proxy,
   gamepad, location simulation and screen recording in Settings.
@@ -108,7 +113,7 @@ Proxy note: the Lab proxy option works with a local Clash/mihomo (or other) prox
   folder, fullscreen (F11), Lawnchair home screen, light/dark themes
   auto-switching by time of day, 15 UI languages with RTL support.
 
-**Honest limit:** per-app independent windows are not in v1.0.0 yet —
+**Honest limit:** per-app independent windows are not in v1.1.1 yet —
 apps open inside the Android desktop window. Per-app windows are on
 the roadmap.
 
@@ -116,9 +121,14 @@ It reuses the Electron build's runtime layout and Android data, so if you
 already run DroidNest v0.6.18, your installed apps and data carry over.
 It also works standalone:
 
-- **Same-folder runtime (preferred):** put `runtime.zip` or an unpacked
+- **Remembered / chosen runtime (first):** once a runtime is found,
+  its folder is remembered and tried first on every launch, so
+  moving `DroidNest.exe` never loses it. You can also pick the
+  folder yourself in Settings → Runtime & environment → Runtime
+  location (folder picker or typed path; validated before saving).
+- **Same-folder runtime:** put `runtime.zip` or an unpacked
   `runtime\` folder (or `resources\runtime\`) next to `DroidNest.exe`.
-  On startup it is detected first; a zip is unpacked automatically and
+  A zip is unpacked automatically and
   the compressed system images inside (`system.img.xz`,
   `vendor.img.gz`, `userdata.img.gz`) are expanded in place, with
   progress in the log panel. No Electron Full build needed.
@@ -129,7 +139,19 @@ It also works standalone:
 - Own settings: `%APPDATA%\DroidNest\rust-settings.json` (separate file so
   the two builds never fight).
 
-## What works (v1.1.0)
+## What works (v1.1.1)
+
+v1.1.1 changes: the runtime location is remembered (moving the
+exe no longer loses the runtime) and can be chosen manually in
+Settings → Runtime & environment; duplicate log lines merge into
+one ×N entry and window-enforcement actions log once per state
+change; the emulator window starts on-screen at the position you
+left it instead of half off-screen; every card, dialog, popup and
+settings row now shares one box style (same radius, border and
+padding) in both themes; Chinese input is built in (Trime + full
+rime-ice dictionary, set as the default keyboard on first start,
+stock Google Pinyin removed, manual update in Settings);
+settings scrolling is smooth again.
 
 v1.1.0 changes (2026-12-13): auto-update check, one-click feedback
 with auto-written issue, clipboard sync, notification forwarding,
@@ -309,7 +331,7 @@ v0.7.3 changes:
 - **Window icon fixed.** The taskbar button and title bar showed
   eframe's default "e" icon because the viewport icon was never set
   (the exe's embedded resource icon was already the W logo). The
-  window now uses the W logo (256×256 RGBA from `assets/logo.png`)
+  window now uses the app logo (256×256 RGBA from `assets/logo.png`)
   for the taskbar, title bar, and Alt-Tab. Note: Windows caches
   icons aggressively — if the old "e" sticks around, extract to a
   fresh folder (or rename the exe) and it will pick up the W.
@@ -420,11 +442,11 @@ Carried over from v0.7.0/v0.7.1:
 Note: without per-app window embedding (below), the emulator's own
 window is the Android screen — launching an app switches to it there.
 
-## Roadmap (not in v1.0.0)
+## Roadmap (not in v1.1.1)
 
 - Per-app independent windows (window embedding/attach, like the old
   Electron build). Until then apps open inside the Android desktop
-  window — this is the main known limit of v1.0.0.
+  window — this is the main known limit of v1.1.1.
 
 ## Build
 
@@ -443,11 +465,11 @@ Linux:
 
 ```sh
 scripts/build-linux.sh
-# -> dist/DroidNest-v1.1.0-linux-x86_64.tar.gz
+# -> dist/DroidNest-v1.1.1-linux-x86_64.tar.gz
 scripts/package-deb.sh
-# -> dist/DroidNest_1.1.0_amd64.deb
+# -> dist/DroidNest_1.1.1_amd64.deb
 scripts/package-appimage.sh
-# -> dist/DroidNest-1.1.0-x86_64.AppImage
+# -> dist/DroidNest-1.1.1-x86_64.AppImage
 ```
 
 macOS (on a Mac; see `docs-macos-build.md` for signing):
@@ -478,5 +500,14 @@ emulator window title matches) and shared folder
 existing installs keep their Android data, settings and files.
 First boot after the rename is cold (snapshot invalidated).
 
+## License
+
 MIT. Based on the WinDroid project (Electron build, itself a fork of
 ApkStart by RoutineMiku, MIT). Not affiliated with Microsoft or Google.
+
+Bundled third-party open-source components, under their own licenses:
+Trime （同文输入法， GPL-3.0, https://github.com/osfans/trime) and
+rime-ice （雾凇拼音， GPL-3.0, https://github.com/iDvel/rime-ice) are
+included in the runtime package (`runtime/ime/`) unmodified; their
+source is available at those repositories. Lawnchair (Apache-2.0) is
+downloaded from its official release on first run.

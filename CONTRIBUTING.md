@@ -1,6 +1,6 @@
 # 贡献指南
 
-欢迎提交 Issue 和 Pull Request。DroidNest（原 WinDroid）v1.1.0 是原生 Rust 应用（egui/eframe），没有 Electron、没有网页套壳，支持 Windows / Linux / macOS。
+欢迎提交 Issue 和 Pull Request。DroidNest（原 WinDroid）v1.1.1 是原生 Rust 应用（egui/eframe），没有 Electron、没有网页套壳，支持 Windows / Linux / macOS。
 
 官网：https://droidnest.us.ci/
 

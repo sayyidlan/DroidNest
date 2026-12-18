@@ -25,14 +25,14 @@
 egui/eframe，暖色编辑风格主题（暖阳浅色 / 深夜深色，
 按时间自动切换）。
 
-## 下载（v1.1.0）
+## 下载（v1.1.1）
 
 在 [GitHub Releases](https://github.com/sayyidlan/DroidNest/releases)
-下载（标签 `v1.1.0`）：
+下载（标签 `v1.1.1`）：
 
-- Windows：[`DroidNest.exe`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest.exe)（约 10 MB）+ [`runtime.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.0.0/runtime.zip)（约 1.36 GB 安卓运行时，自 v1.0.0 未变；应用/一行安装会自动取）
-- Linux x86_64：[`DroidNest_1.1.0_amd64.deb`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest_1.1.0_amd64.deb)（Debian/Ubuntu）或 [`DroidNest-v1.1.0-linux-x86_64.tar.gz`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest-v1.1.0-linux-x86_64.tar.gz)（任意发行版）或 [`DroidNest-1.1.0-x86_64.AppImage`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest-1.1.0-x86_64.AppImage)（AppImage，免安装）
-- macOS（Apple Silicon + Intel）：[`DroidNest-1.1.0-macos-universal.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.0/DroidNest-1.1.0-macos-universal.zip)（通用 `.app`；发布页也有 arm64/x86_64 单独包）
+- Windows：[`DroidNest.exe`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest.exe)（约 10 MB）+ [`runtime.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/runtime.zip)（约 1.49 GB 安卓运行时，已内置中文输入法；应用/一行安装会自动取）
+- Linux x86_64：[`DroidNest_1.1.1_amd64.deb`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest_1.1.1_amd64.deb)（Debian/Ubuntu）或 [`DroidNest-v1.1.1-linux-x86_64.tar.gz`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-v1.1.1-linux-x86_64.tar.gz)（任意发行版）或 [`DroidNest-1.1.1-x86_64.AppImage`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-1.1.1-x86_64.AppImage)（AppImage，免安装）
+- macOS（Apple Silicon + Intel）：[`DroidNest-1.1.1-macos-universal.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-1.1.1-macos-universal.zip)（通用 `.app`；发布页也有 arm64/x86_64 单独包）
 
 官网：https://droidnest.us.ci/ · 社区：https://discord.gg/Qmt93kEBf
 
@@ -55,20 +55,20 @@ irm https://droidnest.us.ci/install.ps1 | iex
 Debian/Ubuntu：
 
 ```sh
-sudo apt install ./DroidNest_1.1.0_amd64.deb
+sudo apt install ./DroidNest_1.1.1_amd64.deb
 ```
 
 任意发行版（AppImage，免安装）：
 
 ```sh
-chmod +x DroidNest-1.1.0-x86_64.AppImage
-./DroidNest-1.1.0-x86_64.AppImage
+chmod +x DroidNest-1.1.1-x86_64.AppImage
+./DroidNest-1.1.1-x86_64.AppImage
 ```
 
 任意发行版（压缩包）：
 
 ```sh
-tar -xzf DroidNest-v1.1.0-linux-x86_64.tar.gz
+tar -xzf DroidNest-v1.1.1-linux-x86_64.tar.gz
 cd DroidNest-linux-x86_64 && ./install.sh   # 或直接运行 ./DroidNest
 ```
 
@@ -83,7 +83,7 @@ Windows 的 `runtime.zip` 不能在 Linux 上跑，所以首次启动时应用�
 
 ### macOS
 
-下载 `DroidNest-1.1.0-macos-universal.zip`，解压后把
+下载 `DroidNest-1.1.1-macos-universal.zip`，解压后把
 `DroidNest.app` 拖到应用程序（Apple Silicon 和 Intel 都支持）。
 应用是 ad-hoc 签名、未公证，首次启动需要右键「打开」确认
 （Gatekeeper）。运行时下载和 Linux 一样。设置和安卓数据在
@@ -95,6 +95,9 @@ Windows 的 `runtime.zip` 不能在 Linux 上跑，所以首次启动时应用�
 - **Play 商店默认就有** — Android 14 Google Play 镜像，登录就能
   正常装应用。实验室开关可以切回纯 AOSP。
 - **Magisk 一键 root** — 自动修补，可逆开关。
+- **中文输入法内置** — 同文输入法加完整雾凇拼音词库，首次启动自动装好，雾凇拼音已启用为默认方案，不用过设置向导、不用手动添加语言
+  并设为默认键盘；设置里可随时检查更新。第一次打开键盘要编译词库，
+  可能等一分钟。
 - **实验室** — 谷歌环境开关、Magisk、共享文件夹、音频、驱动选项、
   剪贴板/通知同步、备份/恢复、代理、手柄、定位模拟、录屏，
   都在设置里。
@@ -105,15 +108,19 @@ Windows 的 `runtime.zip` 不能在 Linux 上跑，所以首次启动时应用�
   摄像头和音频、双向共享文件夹、全屏（F11）、Lawnchair 桌面、
   浅色/深色主题按时间自动切换、15 种界面语言含 RTL 支持。
 
-**说清楚的限制：** 每个应用独立窗口还没做 — 应用在安卓桌面窗口
+**说清楚的限制：** 每个应用独立窗口在 v1.1.1 还没做 — 应用在安卓桌面窗口
 里打开。单应用窗口在路线图上。
 
 它复用 Electron 版的运行时布局和安卓数据，所以如果你已经在用
 DroidNest v0.6.18，装好的应用和数据都会保留。也可以独立使用：
 
-- **同层运行时（推荐）：** 把 `runtime.zip` 或解压好的 `runtime\`
+- **记住 / 手选的运行时（优先）：** 找到运行时后会记住它的
+  文件夹，之后每次启动优先用它，挪动 `DroidNest.exe` 也不会
+  丢。也可以在设置 → 运行时与环境 → 运行时位置里自己选
+  文件夹（文件夹选择器或手动填路径，校验通过才保存）。
+- **同层运行时：** 把 `runtime.zip` 或解压好的 `runtime\`
   文件夹（或 `resources\runtime\`）放到 `DroidNest.exe` 同一层。
-  启动时优先检测；zip 会自动解压，里面的压缩系统镜像
+  zip 会自动解压，里面的压缩系统镜像
   （`system.img.xz`、`vendor.img.gz`、`userdata.img.gz`）会原地
   展开，进度在日志面板。不需要 Electron 完整版。
 - 回退顺序：Electron `settings.json`（`runtime.dir`）、同级
@@ -123,7 +130,16 @@ DroidNest v0.6.18，装好的应用和数据都会保留。也可以独立使用
 - 自身设置：`%APPDATA%\DroidNest\rust-settings.json`（独立文件，
   两个版本不会打架）。
 
-## 已实现功能（v1.1.0）
+## 已实现功能（v1.1.1）
+
+v1.1.1 更新：运行时位置会被记住（挪动 exe 不再找不到运行时），
+也可以在设置 → 运行时与环境里手动选择文件夹；重复日志合并成
+一条 ×N，窗口纠正动作每个状态只记一次；模拟器窗口开机就在
+屏幕内、回到你上次放的位置，不再一半跑到屏幕外；所有卡片、
+弹窗和设置行统一成同一种框体风格（同圆角、同边框、同内边距），
+两个主题一致；中文输入法内置（同文 + 完整雾凇拼音词库，首次
+启动设为默认键盘，谷歌拼音移除，设置里可手动更新）；设置滑动
+恢复流畅。
 
 v1.1.0 更新（2026-12-13）：
 
@@ -368,10 +384,10 @@ v0.7.2 更新：
 注意：没有单应用窗口嵌入（见下）时，模拟器自己的窗口就是安卓
 屏幕 — 启动应用在那里切换过去。
 
-## 路线图
+## 路线图（v1.1.1 尚未包含）
 
 - 每个应用独立窗口（窗口嵌入/挂载，像旧 Electron 版）。在此之前
-  应用在安卓桌面窗口里打开 — 这是目前的主要限制。
+  应用在安卓桌面窗口里打开 — 这是 v1.1.1 的主要限制。
 
 ## 构建
 
@@ -390,11 +406,11 @@ Linux：
 
 ```sh
 scripts/build-linux.sh
-# -> dist/DroidNest-v1.1.0-linux-x86_64.tar.gz
+# -> dist/DroidNest-v1.1.1-linux-x86_64.tar.gz
 scripts/package-deb.sh
-# -> dist/DroidNest_1.1.0_amd64.deb
+# -> dist/DroidNest_1.1.1_amd64.deb
 scripts/package-appimage.sh
-# -> dist/DroidNest-1.1.0-x86_64.AppImage
+# -> dist/DroidNest-1.1.1-x86_64.AppImage
 ```
 
 macOS（在 Mac 上；签名见 `docs-macos-build.md`）：
@@ -429,3 +445,9 @@ scripts/build-macos.sh
 MIT。基于 WinDroid 项目（Electron 版，其本身 fork 自
 ApkStart，MIT），署名保留在 LICENSE 里。与 Microsoft 或
 Google 没有关联。
+
+内置的第三方开源组件按各自许可证分发：同文输入法 Trime
+（GPL-3.0，https://github.com/osfans/trime）与雾凇拼音 rime-ice
+（GPL-3.0，https://github.com/iDvel/rime-ice）未经修改地包含在
+资源包 `runtime/ime/` 里，源码见上述仓库。Lawnchair
+（Apache-2.0）在首次运行时从其官方发布下载。
