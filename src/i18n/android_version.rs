@@ -1,0 +1,387 @@
+//! Android-version switcher UI + log strings, 16 languages.
+//! Same pattern as ime.rs: raw tables here, display-ready
+//! (RTL-shaped) copies out.
+
+use super::log::current;
+use super::Lang;
+use crate::rtl;
+
+macro_rules! av_struct {
+    ($($field:ident),* $(,)?) => {
+        pub struct AndroidVersionStrings { $(pub $field: String,)* }
+        struct Raw { $($field: &'static str,)* }
+        impl AndroidVersionStrings {
+            fn from_raw(raw: Raw, rtl: bool) -> AndroidVersionStrings {
+                AndroidVersionStrings {
+                    $($field: rtl::visual(raw.$field, rtl),)*
+                }
+            }
+        }
+    };
+}
+
+av_struct! {
+    title, desc, current, bundled, installed,
+    download_switch, switch_to, confirm_body, confirm_btn, cancel,
+    busy, failed,
+    log_downloading, log_google_fallback, log_switched, log_rollback,
+    log_already_current, need_bundled_first
+}
+
+pub fn android_version_strings(lang: Lang) -> AndroidVersionStrings {
+    let raw = match lang {
+        Lang::En => Raw {
+            title: "Android version",
+            desc: "Android 14 is bundled. Android 11–17 download as separate runtimes (about 1.4–2.3 GB each) and you can switch back and forth. Each version keeps its own apps and data — switching never deletes them, but apps are not carried across versions. Android stops before switching.",
+            current: "Current",
+            bundled: "Bundled",
+            installed: "Downloaded",
+            download_switch: "Download & switch",
+            switch_to: "Switch",
+            confirm_body: "Switch to Android {version}? Android will stop first. If it is not downloaded yet, about 1.7 GB will be downloaded and verified. Your current version and its data stay untouched, and you can switch back anytime.",
+            confirm_btn: "Stop & switch",
+            cancel: "Cancel",
+            busy: "Downloading Android {version}… {pct}%",
+            failed: "Switching Android version failed: {error}. Nothing was changed.",
+            log_downloading: "Downloading Android {version} runtime…",
+            log_google_fallback: "No Android {version} package in the GitHub release yet; downloading the official Google Play system image from Google instead (Android SDK license terms apply).",
+            log_switched: "Switched to Android {version}. Start Android to use it; your other version and its data are kept.",
+            log_rollback: "Switch failed, rolled back to Android {version}. Your data was not touched.",
+            log_already_current: "Android {version} is already the current version.",
+            need_bundled_first: "Install the bundled Android 14 runtime first, then other versions can be added.",
+        },
+        Lang::Zh => Raw {
+            title: "安卓版本",
+            desc: "安卓 14 是自带的。安卓 11–17 会作为独立运行时下载（每个约 1.4–2.3 GB），可以来回切换。每个版本保留自己的应用和数据——切换不会删掉它们，但应用不会跨版本带过去。切换前会先停止安卓。",
+            current: "当前",
+            bundled: "自带",
+            installed: "已下载",
+            download_switch: "下载并切换",
+            switch_to: "切换",
+            confirm_body: "切换到安卓 {version}？会先停止安卓。如果还没下载，会下载约 1.7 GB 并校验完整性。当前版本和它的数据不会被动，随时可以切回来。",
+            confirm_btn: "停止并切换",
+            cancel: "取消",
+            busy: "正在下载安卓 {version}… {pct}%",
+            failed: "切换安卓版本失败：{error}。什么都没有改动。",
+            log_downloading: "正在下载安卓 {version} 运行时…",
+            log_google_fallback: "GitHub 发布里还没有安卓 {version} 的包，改从谷歌官方下载 Google Play 系统镜像（适用 Android SDK 许可条款）。",
+            log_switched: "已切换到安卓 {version}。启动安卓即可使用；另一个版本和它的数据都保留着。",
+            log_rollback: "切换失败，已回滚到安卓 {version}。你的数据没有被动过。",
+            log_already_current: "安卓 {version} 已经是当前版本了。",
+            need_bundled_first: "先装好自带的安卓 14 运行时，之后才能添加其他版本。",
+        },
+        Lang::De => Raw {
+            title: "Android-Version",
+            desc: "Android 14 ist enthalten. Android 11–17 werden als eigene Laufzeitumgebungen heruntergeladen (je ca. 1,4–2,3 GB), Wechsel hin und zurück ist möglich. Jede Version behält ihre eigenen Apps und Daten — sie werden nie gelöscht, aber Apps werden nicht zwischen Versionen übernommen. Android wird vor dem Wechsel gestoppt.",
+            current: "Aktuell",
+            bundled: "Enthalten",
+            installed: "Heruntergeladen",
+            download_switch: "Herunterladen & wechseln",
+            switch_to: "Wechseln",
+            confirm_body: "Zu Android {version} wechseln? Android wird zuerst gestoppt. Falls noch nicht heruntergeladen, werden ca. 1,7 GB heruntergeladen und geprüft. Deine aktuelle Version und ihre Daten bleiben unberührt, du kannst jederzeit zurückwechseln.",
+            confirm_btn: "Stoppen & wechseln",
+            cancel: "Abbrechen",
+            busy: "Android {version} wird heruntergeladen… {pct}%",
+            failed: "Versionswechsel fehlgeschlagen: {error}. Es wurde nichts geändert.",
+            log_downloading: "Android-{version}-Laufzeit wird heruntergeladen…",
+            log_google_fallback: "Noch kein Android-{version}-Paket im GitHub-Release; lade stattdessen das offizielle Google-Play-Systemabbild von Google (Android-SDK-Lizenzbedingungen gelten).",
+            log_switched: "Zu Android {version} gewechselt. Starte Android, um es zu nutzen; die andere Version und ihre Daten bleiben erhalten.",
+            log_rollback: "Wechsel fehlgeschlagen, zurück zu Android {version}. Deine Daten wurden nicht berührt.",
+            log_already_current: "Android {version} ist bereits die aktuelle Version.",
+            need_bundled_first: "Installiere zuerst die enthaltene Android-14-Laufzeit, dann können andere Versionen hinzugefügt werden.",
+        },
+        Lang::Es => Raw {
+            title: "Versión de Android",
+            desc: "Android 14 viene incluido. Android 11–17 se descargan como entornos separados (unos 1,4–2,3 GB cada uno) y puedes cambiar entre ellos. Cada versión conserva sus propias aplicaciones y datos: cambiar nunca los borra, pero las aplicaciones no se trasladan entre versiones. Android se detiene antes de cambiar.",
+            current: "Actual",
+            bundled: "Incluido",
+            installed: "Descargado",
+            download_switch: "Descargar y cambiar",
+            switch_to: "Cambiar",
+            confirm_body: "¿Cambiar a Android {version}? Android se detendrá primero. Si aún no está descargado, se descargarán unos 1,7 GB y se verificará. Tu versión actual y sus datos quedan intactos, y puedes volver cuando quieras.",
+            confirm_btn: "Detener y cambiar",
+            cancel: "Cancelar",
+            busy: "Descargando Android {version}… {pct}%",
+            failed: "El cambio de versión falló: {error}. No se cambió nada.",
+            log_downloading: "Descargando el entorno de Android {version}…",
+            log_google_fallback: "Aún no hay paquete de Android {version} en la versión de GitHub; se descarga la imagen oficial de Google Play desde Google (se aplican los términos de la licencia del SDK de Android).",
+            log_switched: "Cambiado a Android {version}. Inicia Android para usarlo; la otra versión y sus datos se conservan.",
+            log_rollback: "El cambio falló, se volvió a Android {version}. Tus datos no se tocaron.",
+            log_already_current: "Android {version} ya es la versión actual.",
+            need_bundled_first: "Instala primero el entorno incluido de Android 14; después podrás añadir otras versiones.",
+        },
+        Lang::Fr => Raw {
+            title: "Version d'Android",
+            desc: "Android 14 est inclus. Android 11–17 se téléchargent comme environnements séparés (environ 1,4–2,3 Go chacun) et vous pouvez basculer entre eux. Chaque version garde ses propres applications et données — basculer ne les supprime jamais, mais les applications ne sont pas transférées entre versions. Android s'arrête avant la bascule.",
+            current: "Actuelle",
+            bundled: "Inclus",
+            installed: "Téléchargé",
+            download_switch: "Télécharger et basculer",
+            switch_to: "Basculer",
+            confirm_body: "Basculer vers Android {version} ? Android s'arrêtera d'abord. S'il n'est pas encore téléchargé, environ 1,7 Go seront téléchargés et vérifiés. Votre version actuelle et ses données restent intactes, et vous pouvez revenir à tout moment.",
+            confirm_btn: "Arrêter et basculer",
+            cancel: "Annuler",
+            busy: "Téléchargement d'Android {version}… {pct}%",
+            failed: "Échec du changement de version : {error}. Rien n'a été modifié.",
+            log_downloading: "Téléchargement de l'environnement Android {version}…",
+            log_google_fallback: "Pas encore de paquet Android {version} dans la version GitHub ; téléchargement de l'image système Google Play officielle depuis Google (conditions de licence du SDK Android).",
+            log_switched: "Basculé vers Android {version}. Démarrez Android pour l'utiliser ; l'autre version et ses données sont conservées.",
+            log_rollback: "Échec de la bascule, retour à Android {version}. Vos données n'ont pas été touchées.",
+            log_already_current: "Android {version} est déjà la version actuelle.",
+            need_bundled_first: "Installez d'abord l'environnement Android 14 inclus, ensuite d'autres versions pourront être ajoutées.",
+        },
+        Lang::Pt => Raw {
+            title: "Versão do Android",
+            desc: "O Android 14 vem incluído. O Android 11–17 são baixados como ambientes separados (cerca de 1,4–2,3 GB cada) e você pode alternar entre eles. Cada versão mantém seus próprios aplicativos e dados — alternar nunca os apaga, mas os aplicativos não são levados entre versões. O Android para antes da troca.",
+            current: "Atual",
+            bundled: "Incluído",
+            installed: "Baixado",
+            download_switch: "Baixar e trocar",
+            switch_to: "Trocar",
+            confirm_body: "Trocar para o Android {version}? O Android vai parar primeiro. Se ainda não foi baixado, cerca de 1,7 GB serão baixados e verificados. Sua versão atual e os dados dela ficam intactos, e você pode voltar quando quiser.",
+            confirm_btn: "Parar e trocar",
+            cancel: "Cancelar",
+            busy: "Baixando Android {version}… {pct}%",
+            failed: "A troca de versão falhou: {error}. Nada foi alterado.",
+            log_downloading: "Baixando o ambiente do Android {version}…",
+            log_google_fallback: "Ainda não há pacote do Android {version} na versão do GitHub; baixando a imagem oficial do Google Play do Google (valem os termos da licença do SDK do Android).",
+            log_switched: "Trocado para o Android {version}. Inicie o Android para usar; a outra versão e os dados dela foram mantidos.",
+            log_rollback: "A troca falhou, voltou para o Android {version}. Seus dados não foram tocados.",
+            log_already_current: "O Android {version} já é a versão atual.",
+            need_bundled_first: "Instale primeiro o ambiente incluído do Android 14; depois outras versões poderão ser adicionadas.",
+        },
+        Lang::It => Raw {
+            title: "Versione Android",
+            desc: "Android 14 è incluso. Android 11–17 si scaricano come ambienti separati (circa 1,4–2,3 GB ciascuno) e puoi passare da uno all'altro. Ogni versione conserva le proprie app e i propri dati — il passaggio non li cancella mai, ma le app non vengono trasferite tra versioni. Android si ferma prima del passaggio.",
+            current: "Attuale",
+            bundled: "Incluso",
+            installed: "Scaricato",
+            download_switch: "Scarica e passa",
+            switch_to: "Passa",
+            confirm_body: "Passare ad Android {version}? Android si fermerà prima. Se non è ancora scaricato, verranno scaricati e verificati circa 1,7 GB. La versione attuale e i suoi dati restano intatti, e puoi tornare indietro quando vuoi.",
+            confirm_btn: "Ferma e passa",
+            cancel: "Annulla",
+            busy: "Download di Android {version}… {pct}%",
+            failed: "Passaggio di versione fallito: {error}. Non è stato cambiato nulla.",
+            log_downloading: "Download dell'ambiente Android {version}…",
+            log_google_fallback: "Nessun pacchetto Android {version} nella release GitHub; scarico l'immagine di sistema Google Play ufficiale da Google (valgono i termini di licenza dell'SDK Android).",
+            log_switched: "Passato ad Android {version}. Avvia Android per usarlo; l'altra versione e i suoi dati sono conservati.",
+            log_rollback: "Passaggio fallito, ripristinato Android {version}. I tuoi dati non sono stati toccati.",
+            log_already_current: "Android {version} è già la versione attuale.",
+            need_bundled_first: "Installa prima l'ambiente Android 14 incluso, poi potrai aggiungere altre versioni.",
+        },
+        Lang::Ru => Raw {
+            title: "Версия Android",
+            desc: "Android 14 встроен. Android 11–17 скачиваются как отдельные среды (примерно по 1,4–2,3 ГБ), между ними можно переключаться. У каждой версии свои приложения и данные — переключение их не удаляет, но приложения между версиями не переносятся. Перед переключением Android останавливается.",
+            current: "Текущая",
+            bundled: "Встроенная",
+            installed: "Скачана",
+            download_switch: "Скачать и переключить",
+            switch_to: "Переключить",
+            confirm_body: "Переключить на Android {version}? Android сначала остановится. Если версия ещё не скачана, будет скачано и проверено около 1,7 ГБ. Текущая версия и её данные останутся нетронутыми, вернуться можно в любой момент.",
+            confirm_btn: "Остановить и переключить",
+            cancel: "Отмена",
+            busy: "Скачивание Android {version}… {pct}%",
+            failed: "Не удалось переключить версию: {error}. Ничего не изменилось.",
+            log_downloading: "Скачивание среды Android {version}…",
+            log_google_fallback: "Пакета Android {version} в релизе GitHub пока нет; скачиваю официальный образ Google Play у Google (действуют условия лицензии Android SDK).",
+            log_switched: "Переключено на Android {version}. Запустите Android; другая версия и её данные сохранены.",
+            log_rollback: "Переключение не удалось, откат к Android {version}. Ваши данные не затронуты.",
+            log_already_current: "Android {version} уже является текущей версией.",
+            need_bundled_first: "Сначала установите встроенную среду Android 14, затем можно добавлять другие версии.",
+        },
+        Lang::Ms => Raw {
+            title: "Versi Android",
+            desc: "Android 14 disertakan. Android 11–17 dimuat turun sebagai persekitaran berasingan (kira-kira 1.4–2.3 GB setiap satu) dan anda boleh bertukar antara mereka. Setiap versi mengekalkan aplikasi dan datanya sendiri — pertukaran tidak memadamnya, tetapi aplikasi tidak dibawa merentasi versi. Android berhenti sebelum bertukar.",
+            current: "Semasa",
+            bundled: "Disertakan",
+            installed: "Dimuat turun",
+            download_switch: "Muat turun & tukar",
+            switch_to: "Tukar",
+            confirm_body: "Tukar ke Android {version}? Android akan berhenti dahulu. Jika belum dimuat turun, kira-kira 1.7 GB akan dimuat turun dan disahkan. Versi semasa dan datanya tidak disentuh, dan anda boleh kembali bila-bila masa.",
+            confirm_btn: "Berhenti & tukar",
+            cancel: "Batal",
+            busy: "Memuat turun Android {version}… {pct}%",
+            failed: "Pertukaran versi gagal: {error}. Tiada apa yang diubah.",
+            log_downloading: "Memuat turun persekitaran Android {version}…",
+            log_google_fallback: "Belum ada pakej Android {version} dalam keluaran GitHub; memuat turun imej sistem Google Play rasmi daripada Google (terma lesen SDK Android terpakai).",
+            log_switched: "Bertukar ke Android {version}. Mulakan Android untuk menggunakannya; versi lain dan datanya dikekalkan.",
+            log_rollback: "Pertukaran gagal, kembali ke Android {version}. Data anda tidak disentuh.",
+            log_already_current: "Android {version} sudah menjadi versi semasa.",
+            need_bundled_first: "Pasang persekitaran Android 14 yang disertakan dahulu, kemudian versi lain boleh ditambah.",
+        },
+        Lang::Kk => Raw {
+            title: "Android нұсқасы",
+            desc: "Android 14 кірістірілген. Android 11–17 бөлек орталар ретінде жүктеледі (әрқайсысы шамамен 1,4–2,3 ГБ), олардың арасында ауысуға болады. Әр нұсқаның өз қолданбалары мен деректері сақталады — ауысу оларды жоймайды, бірақ қолданбалар нұсқалар арасында тасымалданбайды. Ауысу алдында Android тоқтайды.",
+            current: "Ағымдағы",
+            bundled: "Кірістірілген",
+            installed: "Жүктелген",
+            download_switch: "Жүктеу және ауысу",
+            switch_to: "Ауысу",
+            confirm_body: "Android {version} нұсқасына ауысу керек пе? Android алдымен тоқтайды. Әлі жүктелмеген болса, шамамен 1,7 ГБ жүктеліп, тексеріледі. Ағымдағы нұсқа мен оның деректері өзгермейді, кез келген уақытта қайта оралуға болады.",
+            confirm_btn: "Тоқтату және ауысу",
+            cancel: "Бас тарту",
+            busy: "Android {version} жүктелуде… {pct}%",
+            failed: "Нұсқаны ауыстыру сәтсіз болды: {error}. Ештеңе өзгертілген жоқ.",
+            log_downloading: "Android {version} ортасы жүктелуде…",
+            log_google_fallback: "GitHub шығарылымында Android {version} пакеті әлі жоқ; Google-дан ресми Google Play жүйелік бейнесі жүктелуде (Android SDK лицензия шарттары қолданылады).",
+            log_switched: "Android {version} нұсқасына ауысты. Қолдану үшін Android-ты іске қосыңыз; басқа нұсқа мен оның деректері сақталды.",
+            log_rollback: "Ауысу сәтсіз болды, Android {version} нұсқасына қайтарылды. Деректеріңізге тиген жоқ.",
+            log_already_current: "Android {version} қазірдің өзінде ағымдағы нұсқа.",
+            need_bundled_first: "Алдымен кірістірілген Android 14 ортасын орнатыңыз, содан кейін басқа нұсқаларды қосуға болады.",
+        },
+        Lang::Hi => Raw {
+            title: "Android संस्करण",
+            desc: "Android 14 शामिल है। Android 11–17 अलग-अलग रनटाइम के रूप में डाउनलोड होते हैं (प्रत्येक लगभग 1.4–2.3 GB) और आप इनके बीच बदल सकते हैं। हर संस्करण अपने ऐप्स और डेटा रखता है — बदलने से वे कभी नहीं मिटते, लेकिन ऐप्स संस्करणों के बीच नहीं ले जाए जाते। बदलने से पहले Android रुक जाता है।",
+            current: "वर्तमान",
+            bundled: "शामिल",
+            installed: "डाउनलोड किया गया",
+            download_switch: "डाउनलोड करें और बदलें",
+            switch_to: "बदलें",
+            confirm_body: "Android {version} पर बदलें? Android पहले रुकेगा। यदि अभी डाउनलोड नहीं हुआ है, तो लगभग 1.7 GB डाउनलोड और सत्यापित होगा। आपका वर्तमान संस्करण और उसका डेटा अछूता रहेगा, और आप कभी भी वापस जा सकते हैं।",
+            confirm_btn: "रोकें और बदलें",
+            cancel: "रद्द करें",
+            busy: "Android {version} डाउनलोड हो रहा है… {pct}%",
+            failed: "संस्करण बदलना विफल रहा: {error}। कुछ भी नहीं बदला गया।",
+            log_downloading: "Android {version} रनटाइम डाउनलोड हो रहा है…",
+            log_google_fallback: "GitHub रिलीज़ में अभी Android {version} पैकेज नहीं है; इसके बजाय Google से आधिकारिक Google Play सिस्टम इमेज डाउनलोड हो रही है (Android SDK लाइसेंस शर्तें लागू)।",
+            log_switched: "Android {version} पर बदल गया। उपयोग के लिए Android शुरू करें; दूसरा संस्करण और उसका डेटा सुरक्षित है।",
+            log_rollback: "बदलना विफल रहा, Android {version} पर वापस लौट गया। आपके डेटा को नहीं छुआ गया।",
+            log_already_current: "Android {version} पहले से ही वर्तमान संस्करण है।",
+            need_bundled_first: "पहले शामिल Android 14 रनटाइम इंस्टॉल करें, फिर अन्य संस्करण जोड़े जा सकते हैं।",
+        },
+        Lang::Bn => Raw {
+            title: "Android সংস্করণ",
+            desc: "Android 14 অন্তর্ভুক্ত। Android 11–17 আলাদা রানটাইম হিসেবে ডাউনলোড হয় (প্রতিটি প্রায় 1.4–2.3 GB) এবং আপনি এগুলোর মধ্যে বদলাতে পারেন। প্রতিটি সংস্করণ নিজের অ্যাপ ও ডেটা রাখে — বদলালে সেগুলো কখনো মোছে না, তবে অ্যাপ সংস্করণের মধ্যে নেওয়া হয় না। বদলানোর আগে Android থেমে যায়।",
+            current: "বর্তমান",
+            bundled: "অন্তর্ভুক্ত",
+            installed: "ডাউনলোড করা",
+            download_switch: "ডাউনলোড ও বদলান",
+            switch_to: "বদলান",
+            confirm_body: "Android {version}-এ বদলাবেন? Android প্রথমে থামবে। এখনো ডাউনলোড না হয়ে থাকলে প্রায় 1.7 GB ডাউনলোড ও যাচাই হবে। আপনার বর্তমান সংস্করণ ও তার ডেটা অক্ষত থাকবে, এবং যেকোনো সময় ফিরে যেতে পারবেন।",
+            confirm_btn: "থামান ও বদলান",
+            cancel: "বাতিল",
+            busy: "Android {version} ডাউনলোড হচ্ছে… {pct}%",
+            failed: "সংস্করণ বদলানো ব্যর্থ হয়েছে: {error}। কিছুই বদলানো হয়নি।",
+            log_downloading: "Android {version} রানটাইম ডাউনলোড হচ্ছে…",
+            log_google_fallback: "GitHub রিলিজে এখনো Android {version} প্যাকেজ নেই; পরিবর্তে Google থেকে অফিসিয়াল Google Play সিস্টেম ইমেজ ডাউনলোড হচ্ছে (Android SDK লাইসেন্সের শর্ত প্রযোজ্য)।",
+            log_switched: "Android {version}-এ বদলে গেছে। ব্যবহারের জন্য Android চালু করুন; অন্য সংস্করণ ও তার ডেটা রাখা আছে।",
+            log_rollback: "বদলানো ব্যর্থ হয়েছে, Android {version}-এ ফিরে গেছে। আপনার ডেটা স্পর্শ করা হয়নি।",
+            log_already_current: "Android {version} ইতিমধ্যেই বর্তমান সংস্করণ।",
+            need_bundled_first: "প্রথমে অন্তর্ভুক্ত Android 14 রানটাইম ইনস্টল করুন, তারপর অন্য সংস্করণ যোগ করা যাবে।",
+        },
+        Lang::Ar => Raw {
+            title: "إصدار أندرويد",
+            desc: "أندرويد 14 مضمّن. يُنزَّل أندرويد 11–17 كبيئتي تشغيل منفصلتين (نحو 1.4–2.3 غيغابايت لكل منهما) ويمكنك التبديل بينهما. يحتفظ كل إصدار بتطبيقاته وبياناته — التبديل لا يحذفها أبدًا، لكن التطبيقات لا تُنقل بين الإصدارات. يتوقف أندرويد قبل التبديل.",
+            current: "الحالي",
+            bundled: "مضمّن",
+            installed: "تم تنزيله",
+            download_switch: "تنزيل وتبديل",
+            switch_to: "تبديل",
+            confirm_body: "التبديل إلى أندرويد {version}؟ سيتوقف أندرويد أولًا. إذا لم يُنزَّل بعد، فسيُنزَّل نحو 1.7 غيغابايت ويُتحقق منه. يبقى إصدارك الحالي وبياناته دون مساس، ويمكنك العودة في أي وقت.",
+            confirm_btn: "إيقاف وتبديل",
+            cancel: "إلغاء",
+            busy: "جارٍ تنزيل أندرويد {version}… {pct}%",
+            failed: "فشل تبديل الإصدار: {error}. لم يتغير شيء.",
+            log_downloading: "جارٍ تنزيل بيئة تشغيل أندرويد {version}…",
+            log_google_fallback: "لا توجد حزمة أندرويد {version} في إصدار GitHub بعد؛ يُنزَّل بدلًا من ذلك صورة نظام Google Play الرسمية من Google (تسري شروط ترخيص Android SDK).",
+            log_switched: "تم التبديل إلى أندرويد {version}. شغّل أندرويد لاستخدامه؛ الإصدار الآخر وبياناته محفوظان.",
+            log_rollback: "فشل التبديل، وتمت العودة إلى أندرويد {version}. لم تُمس بياناتك.",
+            log_already_current: "أندرويد {version} هو الإصدار الحالي بالفعل.",
+            need_bundled_first: "ثبّت أولًا بيئة تشغيل أندرويد 14 المضمّنة، وبعدها يمكن إضافة إصدارات أخرى.",
+        },
+        Lang::Ug => Raw {
+            title: "ئاندىرويد نەشرى",
+            desc: "ئاندىرويد 14 ئىچىگە ئېلىنغان. ئاندىرويد 11–17 ئايرىم ئىجرا مۇھىتى سۈپىتىدە چۈشۈرۈلىدۇ (ھەر بىرى تەخمىنەن 1.4–2.3 GB)، ئارىلىرىدا ئالماشتۇرالايسىز. ھەر بىر نەشر ئۆز ئەپلىرى ۋە سانلىق مەلۇماتلىرىنى ساقلايدۇ — ئالماشتۇرۇش ئۇلارنى ھەرگىز ئۆچۈرمەيدۇ، لېكىن ئەپلەر نەشرلەر ئارىسىدا يۆتكەلمەيدۇ. ئالماشتۇرۇشتىن بۇرۇن ئاندىرويد توختايدۇ.",
+            current: "ھازىرقى",
+            bundled: "ئىچىگە ئېلىنغان",
+            installed: "چۈشۈرۈلگەن",
+            download_switch: "چۈشۈرۈپ ئالماشتۇرۇش",
+            switch_to: "ئالماشتۇرۇش",
+            confirm_body: "ئاندىرويد {version} غا ئالماشتۇرامسىز؟ ئاندىرويد ئالدى بىلەن توختايدۇ. تېخى چۈشۈرۈلمىگەن بولسا، تەخمىنەن 1.7 GB چۈشۈرۈلۈپ تەكشۈرۈلىدۇ. ھازىرقى نەشرىڭىز ۋە ئۇنىڭ سانلىق مەلۇماتلىرىغا تېگىلمەيدۇ، خالىغان ۋاقىتتا قايتالايسىز.",
+            confirm_btn: "توختىتىپ ئالماشتۇرۇش",
+            cancel: "بىكار قىلىش",
+            busy: "ئاندىرويد {version} چۈشۈرۈلۈۋاتىدۇ… {pct}%",
+            failed: "نەشر ئالماشتۇرۇش مەغلۇپ بولدى: {error}. ھېچنېمە ئۆزگەرتىلمىدى.",
+            log_downloading: "ئاندىرويد {version} ئىجرا مۇھىتى چۈشۈرۈلۈۋاتىدۇ…",
+            log_google_fallback: "GitHub نەشرىدە تېخى ئاندىرويد {version} بولىقى يوق؛ ئۇنىڭ ئورنىغا Google دىن رەسمىي Google Play سىستېما ئوبرازى چۈشۈرۈلۈۋاتىدۇ (Android SDK ئىجازەتنامە شەرتلىرى قوللىنىلىدۇ).",
+            log_switched: "ئاندىرويد {version} غا ئالماشتۇرۇلدى. ئىشلىتىش ئۈچۈن ئاندىرويدنى قوزغىتىڭ؛ باشقا نەشر ۋە ئۇنىڭ سانلىق مەلۇماتلىرى ساقلاندى.",
+            log_rollback: "ئالماشتۇرۇش مەغلۇپ بولدى، ئاندىرويد {version} غا قايتۇرۇلدى. سانلىق مەلۇماتلىرىڭىزغا تېگىلمىدى.",
+            log_already_current: "ئاندىرويد {version} ئاللىبۇرۇن ھازىرقى نەشر.",
+            need_bundled_first: "ئالدى بىلەن ئىچىگە ئېلىنغان ئاندىرويد 14 ئىجرا مۇھىتىنى ئورنىتىڭ، ئاندىن باشقا نەشرلەرنى قوشالايسىز.",
+        },
+        Lang::KkArab => Raw {
+            title: "Android نۇسقاسى",
+            desc: "Android 14 ىشىندە. Android 11–17 بولەك ورتالار رەتىندە جۇكتەلەدى (ارقايسىسى شامامەن 1,4–2,3 ГБ)، ولاردىڭ اراسىندا اۋىسۋعا بولادى. ار نۇسقانىڭ وز قولدانبالارى مەن دەرەكتەرى ساقتالادى — اۋىسۋ ولاردى جويىپ جىبەرمەيدى، بىراق قولدانبالار نۇسقالار اراسىندا تاسىمالدانبايدى. اۋىسۋ الدىندا Android توقتايدى.",
+            current: "اعىمداعى",
+            bundled: "ىشىندە",
+            installed: "جۇكتەلگەن",
+            download_switch: "جۇكتەۋ جانە اۋىسۋ",
+            switch_to: "اۋىسۋ",
+            confirm_body: "Android {version} نۇسقاسىنا اۋىساسىز با؟ Android الدىمەن توقتايدى. الى جۇكتەلمەگەن بولسا، شامامەن 1,7 ГБ جۇكتەلىپ، تەكسەرىلەدى. اعىمداعى نۇسقا مەن ونىڭ دەرەكتەرى وزگەرمەيدى، كەز كەلگەن ۋاقىتتا قايتا ورالۋعا بولادى.",
+            confirm_btn: "توقتاتۋ جانە اۋىسۋ",
+            cancel: "باس تارتۋ",
+            busy: "Android {version} جۇكتەلۋدە… {pct}%",
+            failed: "نۇسقانى اۋىستىرۋ ساتسىز بولدى: {error}. ەشتەڭە وزگەرتىلگەن جوق.",
+            log_downloading: "Android {version} ورتاسى جۇكتەلۋدە…",
+            log_google_fallback: "GitHub شىعارىلىمىندا Android {version} پاكەتى الى جوق؛ Google-دان رەسمي Google Play جۇيەلىك بەينەسى جۇكتەلۋدە (Android SDK ليتسەنزيا شارتتارى قولدانىلادى).",
+            log_switched: "Android {version} نۇسقاسىنا اۋىستى. قولدانۋ ءۇشىن Android-تى ىسكە قوسىڭىز؛ باسقا نۇسقا مەن ونىڭ دەرەكتەرى ساقتالدى.",
+            log_rollback: "اۋىسۋ ساتسىز بولدى، Android {version} نۇسقاسىنا قايتارىلدى. دەرەكتەرىڭىزگە تيگەن جوق.",
+            log_already_current: "Android {version} قازىردىڭ وزىندە اعىمداعى نۇسقا.",
+            need_bundled_first: "الدىمەن ىشىندەگى Android 14 ورتاسىن ورناتىڭىز، سودان كەيىن باسقا نۇسقالاردى قوسۋعا بولادى.",
+        },
+        Lang::Az => Raw {
+            title: "Android versiyası",
+            desc: "Android 14 daxilindədir. Android 11–17 ayrıca mühitlər kimi yüklənir (hər biri təxminən 1,4–2,3 GB) və aralarında keçid edə bilərsiniz. Hər versiya öz tətbiqlərini və məlumatlarını saxlayır — keçid onları heç vaxt silmir, amma tətbiqlər versiyalar arasında daşınmır. Keçiddən əvvəl Android dayanır.",
+            current: "Cari",
+            bundled: "Daxilində",
+            installed: "Yüklənib",
+            download_switch: "Yüklə və keç",
+            switch_to: "Keç",
+            confirm_body: "Android {version}-ə keçilsin? Əvvəlcə Android dayanacaq. Hələ yüklənməyibsə, təxminən 1,7 GB yüklənib yoxlanılacaq. Cari versiyanız və məlumatları toxunulmaz qalır, istənilən vaxt geri keçə bilərsiniz.",
+            confirm_btn: "Dayandır və keç",
+            cancel: "Ləğv et",
+            busy: "Android {version} yüklənir… {pct}%",
+            failed: "Android versiyasını dəyişmək alınmadı: {error}. Heç nə dəyişdirilmədi.",
+            log_downloading: "Android {version} mühiti yüklənir…",
+            log_google_fallback: "GitHub buraxılışında hələ Android {version} paketi yoxdur; əvəzinə Google-dan rəsmi Google Play sistem obrazı yüklənir (Android SDK lisenziya şərtləri tətbiq olunur).",
+            log_switched: "Android {version}-ə keçildi. İstifadə üçün Android-i başladın; digər versiyanız və məlumatları saxlanılır.",
+            log_rollback: "Keçid alınmadı, Android {version}-ə geri qaytarıldı. Məlumatlarınıza toxunulmadı.",
+            log_already_current: "Android {version} artıq cari versiyadır.",
+            need_bundled_first: "Əvvəlcə daxildəki Android 14 mühitini quraşdırın, sonra digər versiyalar əlavə oluna bilər.",
+        },
+    };
+    AndroidVersionStrings::from_raw(raw, lang.rtl())
+}
+
+/// Strings in the current UI language (background threads).
+pub fn android_version_log() -> AndroidVersionStrings {
+    android_version_strings(current())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_languages_complete() {
+        for lang in Lang::ALL {
+            let t = android_version_strings(lang);
+            for s in [
+                &t.title, &t.desc, &t.current, &t.bundled, &t.installed,
+                &t.download_switch, &t.switch_to, &t.confirm_btn, &t.cancel,
+                &t.need_bundled_first,
+            ] {
+                assert!(!s.trim().is_empty(), "{lang:?} empty string");
+            }
+            assert!(t.confirm_body.contains("{version}"), "{lang:?}");
+            assert!(t.busy.contains("{version}") && t.busy.contains("{pct}"), "{lang:?}");
+            assert!(t.failed.contains("{error}"), "{lang:?}");
+            assert!(t.log_switched.contains("{version}"), "{lang:?}");
+            assert!(t.log_rollback.contains("{version}"), "{lang:?}");
+            if lang != Lang::En {
+                assert_ne!(t.title, "Android version", "{lang:?} untranslated");
+            }
+        }
+    }
+}

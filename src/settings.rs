@@ -70,35 +70,6 @@ pub struct Settings {
     /// Lawnchair auto-install already done once.
     #[serde(default)]
     pub lawnchair_done: bool,
-    /// Built-in Rime IME (Trime + full rime-ice): install and
-    /// set as default keyboard on first boot. On by default so
-    /// every user can type Chinese out of the box.
-    #[serde(default = "default_true")]
-    pub ime_enabled: bool,
-    /// Rime IME first-boot setup already done once (after this,
-    /// a user switching keyboards is never overridden).
-    #[serde(default)]
-    pub ime_done: bool,
-    /// Trime storage mode preset to app-specific so its
-    /// first-run wizard never blocks typing. Separate from
-    /// ime_done: builds before the wizard fix set ime_done
-    /// while Trime still blocked on Step 1, so those installs
-    /// must run setup once more (idempotent fast path).
-    #[serde(default)]
-    pub ime_storage_preset_done: bool,
-    /// Prefs preset v2 (atomic + validated XML, crash-checked).
-    /// The v1 preset could write a corrupt prefs file
-    /// (DN_EXIT marker after </map>) and still mark setup
-    /// done, crashing Trime on open; those installs must run
-    /// setup once more so the file is repaired in place.
-    #[serde(default)]
-    pub ime_preset_v2_done: bool,
-    /// Preset v3: external-tree ownership fix (shell-owned
-    /// /data/media/0/Android/data/com.osfans.trime made Trime
-    /// exit(10) on write) + Trime-scoped crash verify. Older
-    /// installs must run setup once more to heal ownership.
-    #[serde(default)]
-    pub ime_preset_v3_done: bool,
     /// Custom runtime download URL; empty = official GitHub Release.
     #[serde(default)]
     pub runtime_url: String,
@@ -108,6 +79,21 @@ pub struct Settings {
     /// runtime. Empty = not recorded yet.
     #[serde(default)]
     pub runtime_path: String,
+    /// Active Android version (11–17; 125=12L, 161=16.1). 14 is the bundled
+    /// runtime; 13 and 15 live in sibling `runtime-android13` /
+    /// `runtime-android15` folders once downloaded (see
+    /// android_version.rs). Kept in sync with the image
+    /// discovery actually found, so it never claims a version
+    /// that is not really running.
+    #[serde(default = "default_android_version")]
+    pub android_version: u32,
+    /// Android version + runtime path active before the last
+    /// version switch, recorded so a failed switch can roll
+    /// back to exactly what worked. 0 / empty = no switch yet.
+    #[serde(default)]
+    pub android_version_prev: u32,
+    #[serde(default)]
+    pub runtime_path_prev: String,
     /// Last emulator window position (physical pixels, top-left)
     /// as left by the user; restored by the window sweep on the
     /// next boot, clamped into the work area. None = never seen.
@@ -175,6 +161,7 @@ pub struct Settings {
 }
 
 fn default_resolution() -> usize { 3 } // 1080x1920
+fn default_android_version() -> u32 { 14 } // bundled runtime
 fn default_gpu() -> String { "host".to_string() }
 fn default_memory_mb() -> u32 { 4096 }
 fn default_cores() -> u32 { 4 }
@@ -218,13 +205,11 @@ impl Default for Settings {
             magisk: false,
             install_lawnchair: true,
             lawnchair_done: false,
-            ime_enabled: true,
-            ime_done: false,
-            ime_storage_preset_done: false,
-            ime_preset_v2_done: false,
-            ime_preset_v3_done: false,
             runtime_url: String::new(),
             runtime_path: String::new(),
+            android_version: default_android_version(),
+            android_version_prev: 0,
+            runtime_path_prev: String::new(),
             emu_window_x: None,
             emu_window_y: None,
             auto_update: true,
@@ -283,6 +268,16 @@ impl Settings {
         }
         if s.camera_mode > 3 {
             s.camera_mode = 1;
+        }
+        // Only catalog versions are valid; anything else (hand-
+        // edited file, future version read by an older build)
+        // falls back to the bundled Android 14.
+        if ![11, 12, 125, 13, 14, 15, 16, 161, 17].contains(&s.android_version) {
+            s.android_version = default_android_version();
+        }
+        if s.android_version_prev != 0 && ![11, 12, 125, 13, 14, 15, 16, 161, 17].contains(&s.android_version_prev) {
+            s.android_version_prev = 0;
+            s.runtime_path_prev.clear();
         }
         // Legacy settings with camera off and no mode recorded.
         if !s.camera && s.camera_mode == 0 {
@@ -422,6 +417,9 @@ mod tests {
         assert_eq!(s.data_mb, 6144);
         assert!(!s.clipboard_sync);
         assert!(!s.notifications);
+        assert_eq!(s.android_version, 14); // bundled by default
+        assert_eq!(s.android_version_prev, 0);
+        assert!(s.runtime_path_prev.is_empty());
         let s: Settings =
             serde_json::from_str(r#"{"clipboard_sync":true,"notifications":true}"#).unwrap();
         assert!(s.clipboard_sync && s.notifications);

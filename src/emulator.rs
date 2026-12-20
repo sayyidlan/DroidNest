@@ -419,6 +419,56 @@ pub fn gpu_chain(preferred: &str) -> Vec<String> {
     chain
 }
 
+/// After every boot: keep the soft keyboard available with a
+/// physical keyboard attached (show_ime_with_hard_keyboard=1),
+/// and undo the removed built-in Trime/Rime IME on installs
+/// that had it — restore Google Pinyin (or Gboard/Latin) as
+/// default and uninstall Trime. Best-effort background work;
+/// fresh installs without Trime only get the keyboard setting.
+fn apply_physical_keyboard_setting(rt: &Runtime) {
+    let rt = rt.clone();
+    std::thread::spawn(move || {
+        let adb = Adb::new(&rt);
+        let _ = adb.shell(
+            &["settings", "put", "secure", "show_ime_with_hard_keyboard", "1"],
+            Duration::from_secs(10),
+        );
+        restore_default_ime(&adb);
+    });
+}
+
+fn restore_default_ime(adb: &Adb) {
+    let shell = |args: &[&str]| adb.shell(args, Duration::from_secs(20)).unwrap_or_default();
+    let pkgs = shell(&["pm", "list", "packages"]);
+    if !pkgs.lines().any(|l| l.trim() == "package:com.osfans.trime") {
+        return;
+    }
+    // Google Pinyin may have been uninstalled for user 0 or
+    // disabled by the old built-in IME setup; bring it back.
+    for pkg in [
+        "com.android.inputmethod.pinyin",
+        "com.google.android.inputmethod.latin",
+        "com.android.inputmethod.latin",
+    ] {
+        let _ = shell(&["pm", "install-existing", pkg]);
+        let _ = shell(&["pm", "enable", pkg]);
+    }
+    let imes = shell(&["ime", "list", "-a", "-s"]);
+    let pick = [
+        "com.android.inputmethod.pinyin/.PinyinIME",
+        "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME",
+        "com.android.inputmethod.latin/.LatinIME",
+    ]
+    .into_iter()
+    .find(|id| imes.lines().any(|l| l.trim() == *id));
+    if let Some(id) = pick {
+        let _ = shell(&["ime", "enable", id]);
+        let _ = shell(&["ime", "set", id]);
+    }
+    let _ = shell(&["pm", "uninstall", "com.osfans.trime"]);
+    crate::applog::append("removed built-in Trime IME, restored default keyboard");
+}
+
 /// Start the runtime and wait until Android has booted.
 /// `log` receives human-readable progress lines for the UI.
 pub fn start(
@@ -510,6 +560,18 @@ pub fn start(
                 "AVD renamed windroid -> droidnest, restarting Android (data preserved)",
             ));
             stop_verified(rt, &adb, occ_pid, &occ_avd);
+        } else if !runtime::keyboard_config_ok(&cfg) {
+            // Adopting never rewrites config.ini, so a leftover
+            // launched without the host keyboard (older build /
+            // by hand) would keep laptop typing dead all
+            // session. Restart once; ensure_avd writes the
+            // pinned keyboard lines before the fresh spawn.
+            log(log_fill(
+                &crate::i18n::lab_log().log_lab_applied,
+                "what",
+                "physical keyboard off in the running emulator's config, restarting Android (data preserved)",
+            ));
+            stop_verified(rt, &adb, occ_pid, &occ_avd);
         } else if cfg_val("hw.camera.back") != want_back
             || cfg_val("hw.camera.front") != want_front
             || launched_back != want_back
@@ -533,6 +595,7 @@ pub fn start(
             // verified pid. A dummy instantly-exiting child is
             // purely a handle.
             let dummy = crate::platform::dummy_child().map_err(|e| e.to_string())?;
+            apply_physical_keyboard_setting(rt);
             return Ok(RunningEmulator {
                 child: dummy,
                 gpu: s.gpu.clone(),
@@ -607,6 +670,7 @@ pub fn start(
                     log(log_strings().software_warning);
                 }
                 log(log_fill(&log_strings().android_ready, "gpu", &gpu));
+                apply_physical_keyboard_setting(rt);
                 let pid = child.id();
                 return Ok(RunningEmulator {
                     child,

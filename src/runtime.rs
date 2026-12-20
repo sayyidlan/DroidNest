@@ -247,6 +247,37 @@ pub const EMULATOR_PORT: u16 = 5554;
 /// Dedicated adb server port so we never fight a user's own adb server.
 pub const ADB_SERVER_PORT: u16 = 5044;
 
+/// Physical (host laptop) keyboard lines for config.ini, written
+/// by `ensure_avd` on every fresh spawn. `hw.keyboard=yes` alone
+/// relies on emulator defaults for the rest: lid defaults to
+/// false only for API >= 12 targets and charmap to qwerty2, so
+/// spell all three out — a closed/absent lid is exactly the
+/// state where Android reports hardKeyboardHidden and host
+/// typing never reaches the guest (user report, Felix: laptop
+/// keyboard typing did not apply in Android). The guest-side
+/// half of that fix is `ime::ensure_physical_keyboard`
+/// (show_ime_with_hard_keyboard), applied after every boot.
+pub const KEYBOARD_CONFIG_LINES: [&str; 3] = [
+    "hw.keyboard=yes",
+    "hw.keyboard.lid=no",
+    "hw.keyboard.charmap=qwerty2",
+];
+
+/// Does an existing config.ini already expose the host keyboard
+/// the way `KEYBOARD_CONFIG_LINES` would write it? The adopt
+/// path in emulator::start never rewrites config.ini, so a
+/// leftover emulator launched by an older build (or by hand)
+/// with hw.keyboard=no / a closable lid must be restarted
+/// instead of adopted, or physical typing stays dead all
+/// session. Missing keys count as not-ok: defaults are what
+/// we are pinning down, and one restart settles it.
+pub fn keyboard_config_ok(config_ini: &str) -> bool {
+    KEYBOARD_CONFIG_LINES.iter().all(|line| {
+        let (key, want) = line.split_once('=').unwrap();
+        ini_value(config_ini, key).as_deref() == Some(want)
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct Runtime {
     pub root: PathBuf,
@@ -297,10 +328,34 @@ pub fn google_env() -> bool {
     GOOGLE_ENV.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Preferred Android API level for image choice, set from
+/// Settings (android_version) before discovery: a runtime
+/// folder holding several images boots the selected version,
+/// not always Android 14. Process-wide like GOOGLE_ENV because
+/// deploy paths deep in this module rediscover on their own.
+static PREFERRED_API: std::sync::Mutex<String> =
+    std::sync::Mutex::new(String::new());
+
+pub fn set_preferred_api(api: &str) {
+    *PREFERRED_API.lock().unwrap() = api.to_string();
+}
+
+pub fn preferred_api() -> String {
+    let v = PREFERRED_API.lock().unwrap().clone();
+    if v.is_empty() { "34".to_string() } else { v }
+}
+
 /// Scan `<root>/android-<api>/<tag>/<abi>` for a usable system image.
-/// Prefers the Google Play image (android-34/google_apis_playstore/x86_64),
-/// then any Play image, then anything with an expanded system.img.
+/// Prefers the Google Play image at the preferred API level
+/// (android-34/google_apis_playstore/x86_64 by default), then
+/// any Play image, then anything with an expanded system.img.
 pub fn find_image(sys_root: &Path) -> Option<ImageChoice> {
+    find_image_with(sys_root, &preferred_api())
+}
+
+/// find_image with an explicit preferred API (version-switch
+/// validation must not depend on, or disturb, the global).
+pub fn find_image_with(sys_root: &Path, preferred: &str) -> Option<ImageChoice> {
     let mut found: Vec<ImageChoice> = Vec::new();
     let apis = std::fs::read_dir(sys_root).ok()?;
     for api_entry in apis.flatten() {
@@ -350,7 +405,7 @@ pub fn find_image(sys_root: &Path) -> Option<ImageChoice> {
         if img.play != google {
             score += 10;
         }
-        if img.api != "34" {
+        if img.api != preferred {
             score += 5;
         }
         if img.abi != platform::host_abi() {
@@ -378,26 +433,58 @@ pub fn validate_runtime_path(picked: &Path) -> Option<PathBuf> {
     None
 }
 
+/// AVD home for one API level. Android 14 keeps the historic
+/// home (Electron `runtime.avdDir` or `<data>/avd`) so existing
+/// userdata is untouched. Other versions get their own home
+/// (`<data>/avd-android13`, `avd-android15`): userdata is
+/// preserved per version and switching back restores it exactly,
+/// instead of ensure_avd's image-identity wipe destroying it.
+/// Apps/data are deliberately NOT carried across versions —
+/// Android userdata cannot safely downgrade, and an in-place
+/// upgrade would make rollback impossible.
+pub fn avd_home_for(data: &Path, electron_avd: &str, api: &str) -> PathBuf {
+    match api {
+        "34" => {
+            if !electron_avd.is_empty() {
+                PathBuf::from(electron_avd)
+            } else {
+                data.join("avd")
+            }
+        }
+        "33" => data.join("avd-android13"),
+        "35" => data.join("avd-android15"),
+        other => data.join(format!(
+            "avd-android-api{}",
+            other.replace('.', "_")
+        )),
+    }
+}
+
 /// Build a Runtime from a validated root, or None when the system
 /// image is missing from both the root and the data dir.
 fn runtime_at(root: PathBuf, data: &Path, electron_avd: &str) -> Option<Runtime> {
+    runtime_at_with(root, data, electron_avd, &preferred_api())
+}
+
+fn runtime_at_with(
+    root: PathBuf,
+    data: &Path,
+    electron_avd: &str,
+    preferred: &str,
+) -> Option<Runtime> {
     if !is_runtime_dir(&root) {
         return None;
     }
     // System images: runtime's own first, then the data dir's copy
     // (older installs kept images under %APPDATA%\DroidNest).
-    let (sys_img_root, image) = match find_image(&root.join("system-images")) {
+    let (sys_img_root, image) = match find_image_with(&root.join("system-images"), preferred) {
         Some(img) => (root.join("system-images"), img),
-        None => match find_image(&data.join("system-images")) {
+        None => match find_image_with(&data.join("system-images"), preferred) {
             Some(img) => (data.join("system-images"), img),
             None => return None,
         },
     };
-    let avd_home = if !electron_avd.is_empty() {
-        PathBuf::from(electron_avd)
-    } else {
-        data.join("avd")
-    };
+    let avd_home = avd_home_for(data, electron_avd, &image.api);
     Some(Runtime {
         emulator_exe: root.join("emulator").join(platform::emulator_name()),
         adb_exe: root.join("platform-tools").join(platform::adb_name()),
@@ -406,6 +493,29 @@ fn runtime_at(root: PathBuf, data: &Path, electron_avd: &str) -> Option<Runtime>
         image,
         avd_home,
     })
+}
+
+/// Validate `root` as a runtime for exactly this API level:
+/// emulator + platform-tools present and the chosen image is
+/// the google_apis_playstore image for `api` and this host's
+/// ABI, expanded. This is the gate a downloaded/replaced
+/// version runtime must pass before any switch is persisted —
+/// a package for the wrong version or ABI never activates.
+pub fn runtime_at_api(root: &Path, api: &str) -> Option<Runtime> {
+    let data = settings::data_dir();
+    let (_, electron_avd) = settings::electron_runtime_dirs();
+    let rt = runtime_at_with(root.to_path_buf(), &data, &electron_avd, api)?;
+    // The image must be the root's own (a data-dir fallback
+    // image would silently boot a different version than the
+    // folder claims), exact API, Play tag, host ABI.
+    if rt.sys_img_root != root.join("system-images")
+        || rt.image.api != api
+        || !rt.image.play
+        || rt.image.abi != platform::host_abi()
+    {
+        return None;
+    }
+    Some(rt)
 }
 
 /// Candidate roots in priority order. Pure (unit-tested): the
@@ -480,14 +590,31 @@ pub fn discover() -> Option<Runtime> {
     let exe_dir = procutil::exe_dir();
     let data = settings::data_dir();
     let mut settings = Settings::load();
+    // Image choice follows the selected Android version.
+    set_preferred_api(crate::android_version::api_dir_for_version(settings.android_version));
 
     for root in runtime_candidates(&settings.runtime_path, &exe_dir, &electron_dir, &data) {
         let Some(rt) = runtime_at(root, &data, &electron_avd) else {
             continue;
         };
         let root_text = rt.root.display().to_string();
+        // Keep settings truthful: if the selected version's
+        // runtime is gone and discovery fell back to another
+        // version, record the version actually found (this is
+        // also the last-resort rollback path).
+        let found_version = crate::android_version::version_for_api(&rt.image.api);
+        let mut dirty = false;
         if settings.runtime_path != root_text {
             settings.runtime_path = root_text;
+            dirty = true;
+        }
+        if let Some(v) = found_version {
+            if settings.android_version != v {
+                settings.android_version = v;
+                dirty = true;
+            }
+        }
+        if dirty {
             settings.save();
         }
         return Some(rt);
@@ -1039,6 +1166,58 @@ pub fn legacy_avd_pending(avd_home: &Path) -> bool {
     new_userdata.metadata().map(|m| m.len()).unwrap_or(0) == 0
 }
 
+/// Clone a directory tree into `dst`, hardlinking files when
+/// possible (same filesystem — version runtimes are siblings,
+/// so the ~560 MB emulator/platform-tools clone costs ~no
+/// extra disk) and copying otherwise. Symlinks are recreated
+/// as links, never followed. Used to assemble a version
+/// runtime from the bundled emulator + a downloaded system
+/// image. Note hardlinked files share content: nothing in the
+/// runtime tree is modified in place after deploy (Magisk's
+/// patched ramdisk is a new file at the root), so sharing is
+/// safe; deleting one version never affects another.
+pub(crate) fn link_or_copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    link_or_copy_tree_depth(src, dst, 0)
+}
+
+fn link_or_copy_tree_depth(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
+    if depth > 32 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "directory nesting too deep",
+        ));
+    }
+    std::fs::create_dir_all(dst)?;
+    for e in std::fs::read_dir(src)? {
+        let e = e?;
+        let to = dst.join(e.file_name());
+        let ft = e.file_type()?;
+        if ft.is_dir() {
+            link_or_copy_tree_depth(&e.path(), &to, depth + 1)?;
+        } else if ft.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = std::fs::read_link(e.path())?;
+                let _ = std::fs::remove_file(&to);
+                std::os::unix::fs::symlink(&target, &to)?;
+            }
+            #[cfg(not(unix))]
+            {
+                // Windows runtime trees have no symlinks; copy
+                // the target's content instead of following a
+                // link out of the tree.
+                std::fs::copy(e.path(), &to)?;
+            }
+        } else if ft.is_file() {
+            let _ = std::fs::remove_file(&to);
+            if std::fs::hard_link(e.path(), &to).is_err() {
+                std::fs::copy(e.path(), &to)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     copy_dir_recursive_depth(src, dst, 0)
 }
@@ -1314,7 +1493,11 @@ pub fn ensure_avd(rt: &Runtime, s: &Settings, gpu: &str) -> Result<AvdPrepared, 
         format!("disk.dataPartition.size={}M", s.data_mb),
         "hw.gpu.enabled=yes".to_string(),
         format!("hw.gpu.mode={gpu}"),
-        "hw.keyboard=yes".to_string(),
+        // Host laptop keyboard: present, lid pinned open,
+        // qwerty2 charmap (see KEYBOARD_CONFIG_LINES).
+        KEYBOARD_CONFIG_LINES[0].to_string(),
+        KEYBOARD_CONFIG_LINES[1].to_string(),
+        KEYBOARD_CONFIG_LINES[2].to_string(),
         // Virtual Wi-Fi must be explicit or wlan0 stays NO-CARRIER on the
         // API 34 Play image and every app reports network errors.
         "hw.wifi=yes".to_string(),
@@ -1671,6 +1854,33 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_config_lines_and_adopt_check() {
+        // The exact lines ensure_avd writes every fresh spawn.
+        assert_eq!(
+            KEYBOARD_CONFIG_LINES,
+            [
+                "hw.keyboard=yes",
+                "hw.keyboard.lid=no",
+                "hw.keyboard.charmap=qwerty2"
+            ]
+        );
+        let ours = format!("AvdId=droidnest\n{}\nhw.mainKeys=no\n", KEYBOARD_CONFIG_LINES.join("\n"));
+        assert!(keyboard_config_ok(&ours));
+        // Older/hand-written configs that leave host typing dead:
+        // keyboard off, closable lid, or keys missing entirely
+        // (relying on emulator defaults) all force a restart
+        // instead of adoption.
+        assert!(!keyboard_config_ok("hw.keyboard=no\nhw.keyboard.lid=no\nhw.keyboard.charmap=qwerty2\n"));
+        assert!(!keyboard_config_ok("hw.keyboard=yes\nhw.keyboard.lid=yes\nhw.keyboard.charmap=qwerty2\n"));
+        assert!(!keyboard_config_ok("hw.keyboard=yes\n"));
+        assert!(!keyboard_config_ok(""));
+        // Whitespace around = is tolerated, like ini_value.
+        assert!(keyboard_config_ok(
+            "hw.keyboard = yes\nhw.keyboard.lid = no\nhw.keyboard.charmap = qwerty2\n"
+        ));
+    }
+
+    #[test]
     fn ini_parsing() {
         let text = "tag.id=google_apis_playstore\nimage.sysdir.1=D:/x/\n";
         assert_eq!(ini_value(text, "tag.id").unwrap(), "google_apis_playstore");
@@ -2019,7 +2229,7 @@ pub fn accel_check(rt: &Runtime) -> String {
 /// folder is writable (standalone layout), otherwise the per-user
 /// data dir — a system install (e.g. the .deb's /usr/bin) is
 /// root-owned, and discover() already checks `data_dir()/runtime`.
-fn runtime_base_dir() -> PathBuf {
+pub(crate) fn runtime_base_dir() -> PathBuf {
     let exe_dir = procutil::exe_dir();
     let probe = exe_dir.join(".droidnest-write-test");
     match std::fs::write(&probe, b"") {
@@ -2486,6 +2696,55 @@ mod verify_tests {
         std::fs::write(&src, b"not zstd at all").unwrap();
         let dst = dir.join("system.img.part");
         assert!(expand_one(&src, &dst).is_err());
+    }
+
+    #[test]
+    fn avd_home_is_per_version_and_14_keeps_legacy() {
+        let data = Path::new("/data");
+        // Android 14: historic home, Electron override honoured.
+        assert_eq!(avd_home_for(data, "", "34"), data.join("avd"));
+        assert_eq!(avd_home_for(data, "/electron/avd", "34"), PathBuf::from("/electron/avd"));
+        // 13/15: own homes (userdata preserved per version),
+        // Electron override does not leak into them.
+        assert_eq!(avd_home_for(data, "", "33"), data.join("avd-android13"));
+        assert_eq!(avd_home_for(data, "/electron/avd", "35"), data.join("avd-android15"));
+        assert_eq!(avd_home_for(data, "", "36"), data.join("avd-android-api36"));
+        assert_eq!(avd_home_for(data, "", "37.0"), data.join("avd-android-api37_0"));
+    }
+
+    #[test]
+    fn preferred_api_and_exact_api_validation() {
+        // Runtime holding both 34 and 35 Play images: image
+        // choice follows the preferred API, and runtime_at_api
+        // accepts only the exact requested version.
+        let base = std::env::temp_dir().join(format!("droidnest-api-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("runtime-android15");
+        std::fs::create_dir_all(root.join("emulator")).unwrap();
+        std::fs::create_dir_all(root.join("platform-tools")).unwrap();
+        std::fs::write(root.join("emulator").join(platform::emulator_name()), b"x").unwrap();
+        std::fs::write(root.join("platform-tools").join(platform::adb_name()), b"x").unwrap();
+        for api in ["34", "35"] {
+            let img = root
+                .join("system-images")
+                .join(format!("android-{api}"))
+                .join("google_apis_playstore")
+                .join(platform::host_abi());
+            std::fs::create_dir_all(&img).unwrap();
+            std::fs::write(img.join("kernel-ranchu"), b"x").unwrap();
+            let f = std::fs::File::create(img.join("system.img")).unwrap();
+            f.set_len(101 * 1024 * 1024).unwrap();
+        }
+        let sys = root.join("system-images");
+        assert_eq!(find_image_with(&sys, "34").unwrap().api, "34");
+        assert_eq!(find_image_with(&sys, "35").unwrap().api, "35");
+        let rt = runtime_at_api(&root, "35").unwrap();
+        assert_eq!(rt.image.api, "35");
+        assert!(rt.avd_home.ends_with("avd-android15"));
+        // A version that is not in the folder never validates,
+        // even though another usable image is present.
+        assert!(runtime_at_api(&root, "33").is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

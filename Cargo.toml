@@ -18,7 +18,18 @@ image = { version = "0.25", default-features = false, features = ["png", "webp"]
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 xz2 = { version = "0.1.7", features = ["static"] }
-ureq = { version = "3", default-features = false, features = ["native-tls"] }
+# TLS: rustls + bundled Mozilla (webpki) roots is the primary
+# stack — it does not depend on the OS certificate store, whose
+# SChannel chain building failed on real Windows with
+# "unable to find any user-specified roots in the final cert
+# chain" (ureq native-tls + webpki roots disables built-in
+# roots). native-tls with the platform verifier stays compiled
+# as the fallback for networks whose TLS is intercepted by a
+# locally-installed CA (proxy/antivirus) that only the OS
+# store trusts. ring is the rustls crypto provider (pure
+# build, cross-compiles to windows-gnu; aws-lc-rs does not).
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.11.3"
 ruzstd = "0.9.1"
 

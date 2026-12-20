@@ -1,4 +1,4 @@
-//! Full UI localization: 15 languages, RTL included.
+//! Full UI localization: 16 languages, RTL included.
 //!
 //! Every user-visible string in the main UI, settings, onboarding
 //! and manual comes from `Strings` / `manual()` here — no hardcoded
@@ -26,6 +26,7 @@ pub enum Lang {
     Kk,
     KkArab,
     Ar,
+    Az,
 }
 
 impl Lang {
@@ -45,6 +46,7 @@ impl Lang {
             "kk" => Lang::Kk,
             "kk-arab" => Lang::KkArab,
             "ar" => Lang::Ar,
+            "az" => Lang::Az,
             _ => Lang::En,
         }
     }
@@ -66,6 +68,7 @@ impl Lang {
             Lang::Kk => "kk",
             Lang::KkArab => "kk-arab",
             Lang::Ar => "ar",
+            Lang::Az => "az",
         }
     }
 
@@ -92,11 +95,12 @@ impl Lang {
             Lang::Kk => "Қазақша",
             Lang::KkArab => "قازاقشا",
             Lang::Ar => "العربية",
+            Lang::Az => "Azərbaycan dili",
         };
         rtl::visual(raw, self.rtl())
     }
 
-    pub const ALL: [Lang; 15] = [
+    pub const ALL: [Lang; 16] = [
         Lang::En,
         Lang::Zh,
         Lang::De,
@@ -112,6 +116,7 @@ impl Lang {
         Lang::Kk,
         Lang::KkArab,
         Lang::Ar,
+        Lang::Az,
     ];
 }
 
@@ -177,11 +182,13 @@ strings_struct! {
     log_deploying_start, log_read_apps_failed,
 }
 
+mod android_version;
+mod az;
 mod app_names;
 mod data_a;
 mod data_b;
 mod data_c;
-pub mod ime;
+pub mod keymap;
 pub mod lab;
 mod lab_a;
 mod lab_b;
@@ -191,8 +198,13 @@ mod log_a;
 mod log_b;
 mod log_c;
 
+pub use android_version::{
+    android_version_log, android_version_strings, AndroidVersionStrings,
+};
 pub use app_names::{known_app_label, locale_candidates};
-pub use ime::{ime_log, ime_strings, ImeStrings};
+pub use keymap::{keymap_strings, KeymapStrings};
+#[cfg_attr(not(windows), allow(unused_imports))] // capture log: Windows-only
+pub use keymap::keymap_log;
 pub use lab::{lab_log, lab_strings, LabStrings};
 pub use log::{fill as log_fill, log as log_strings, set_current as set_log_language};
 
@@ -213,6 +225,7 @@ pub fn strings(lang: Lang) -> Strings {
         Lang::Ar => data_c::ar(),
         Lang::Ug => data_c::ug(),
         Lang::KkArab => data_c::kk_arab(),
+        Lang::Az => az::az(),
     };
     Strings::from_raw(raw, lang.rtl())
 }
@@ -235,6 +248,7 @@ pub fn manual(lang: Lang) -> Vec<(String, String)> {
         Lang::Ar => data_c::MANUAL_AR,
         Lang::Ug => data_c::MANUAL_UG,
         Lang::KkArab => data_c::MANUAL_KK_ARAB,
+        Lang::Az => az::MANUAL_AZ,
     };
     raw.iter()
         .map(|(t, b)| (rtl::visual(t, lang.rtl()), rtl::visual(b, lang.rtl())))
@@ -536,6 +550,37 @@ mod tests {
                 assert_ne!(t.nav_settings, "Settings", "{lang:?} untranslated");
             }
         }
+    }
+
+    #[test]
+    fn azerbaijani_is_complete_not_english_fallback() {
+        assert_eq!(Lang::ALL.len(), 16);
+        assert_eq!(Lang::from_code("az"), Lang::Az);
+        assert_eq!(Lang::Az.code(), "az");
+        assert_eq!(Lang::Az.native_name(), "Azərbaycan dili");
+        assert!(!Lang::Az.rtl());
+        let t = strings(Lang::Az);
+        assert_eq!(t.nav_settings, "Parametrlər");
+        assert_eq!(t.nav_apps, "Tətbiqlər");
+        assert_ne!(t.hint_ready, strings(Lang::En).hint_ready);
+        let manual = manual(Lang::Az);
+        assert_eq!(manual.len(), 13);
+        assert!(manual[0].0.contains("30 saniyədə"));
+        assert!(manual[5].1.contains("16 interfeys dili"));
+        assert!(manual[5].1.contains("Azərbaycan dili"));
+        // Every bundle resolves for Az (exhaustive matches
+        // already forbid a missing arm; spot-check content).
+        assert_eq!(keymap_strings(Lang::Az).title, "Düymə təyini");
+        assert_eq!(
+            android_version_strings(Lang::Az).title,
+            "Android versiyası"
+        );
+        assert_eq!(lab_strings(Lang::Az).camera_off, "Bağlı");
+        assert_eq!(
+            known_app_label("com.android.settings", Lang::Az),
+            Some("Parametrlər")
+        );
+        assert_eq!(locale_candidates(Lang::Az), &["az", "az-AZ"]);
     }
 
     #[test]

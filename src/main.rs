@@ -18,12 +18,14 @@
 //! embedding is TODO (see README).
 
 mod adb;
+mod android_version;
+mod button_style;
 mod assets_b64;
 mod applog;
 mod download;
 mod apkicon;
 mod emulator;
-mod ime;
+mod keymap;
 mod lab;
 mod platform;
 mod procutil;
@@ -40,12 +42,15 @@ mod winfix;
 use adb::{Adb, AppInfo};
 use emulator::RunningEmulator;
 use runtime::Runtime;
-use i18n::{ImeStrings, LabStrings, Lang, Strings};
+use i18n::{
+    AndroidVersionStrings, KeymapStrings, LabStrings, Lang,
+    Strings,
+};
 use settings::{Settings, GPU_MODES, RESOLUTIONS};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 // ---------- Themes ----------
 
@@ -298,10 +303,10 @@ enum Msg {
     /// First-boot Lawnchair install + set-default finished; only
     /// now may Android be presented as ready.
     LawnchairReady,
-    /// Built-in Rime IME setup/update finished (ok = default now).
-    ImeDone(bool),
     Cleaned,
     RuntimeProgress(download::Progress),
+    /// Android version download/switch finished (target version).
+    AndroidVersionSwitched(Result<Runtime, String>, u32),
     /// Magisk one-click patch finished.
     MagiskDone(Result<(), String>),
     /// One shared-folder sync round (manual = user tapped Sync).
@@ -314,6 +319,7 @@ enum Msg {
     Notifs(Vec<sync::Notif>),
     /// Status line for proxy/backup/location/record actions.
     SyncStatus(String),
+    /// Host-input injection failed (error text for the log).
     BackupDone(Result<PathBuf, String>),
     RecordDone(Result<PathBuf, String>),
     /// Clash detect finished (Lab proxy row).
@@ -467,9 +473,6 @@ struct App {
     /// First-boot Lawnchair install thread in flight; close/stop
     /// during it must stop the emulator, not wait forever.
     lawnchair_installing: bool,
-    /// IME strings + setup/update thread in flight.
-    it: ImeStrings,
-    ime_busy: bool,
     /// Support strings (update + feedback) in current language.
     st: support::SupportStrings,
     update_info: Option<support::UpdateInfo>,
@@ -493,6 +496,22 @@ struct App {
     recording: bool,
     record_busy: bool,
     record_status: Option<String>,
+    /// Key-mapping strings + shared profile store (editor and
+    /// capture engine read/write the same Arc) + editor state.
+    kt: KeymapStrings,
+    keymaps: Arc<Mutex<keymap::KeymapStore>>,
+    keymap_engine: Option<keymap::Engine>,
+    keymap_profile: usize,
+    keymap_mapping: usize,
+    keymap_app_pick: usize,
+    keymap_package_input: String,
+    keymap_package_invalid: bool,
+    keymap_capturing: bool,
+    /// Android version switcher: box state, a switch waiting
+    /// for Android to stop first, and its strings.
+    av_state: android_version::VersionUiState,
+    av_pending: Option<u32>,
+    avt: AndroidVersionStrings,
 }
 
 impl App {
@@ -503,7 +522,8 @@ impl App {
         i18n::set_log_language(lang);
         let t = i18n::strings(lang);
         let lt = i18n::lab_strings(lang);
-        let it = i18n::ime_strings(lang);
+        let kt = i18n::keymap_strings(lang);
+        let avt = i18n::android_version_strings(lang);
         let st = support::strings(lang);
         let yt = sync::strings(lang);
         runtime::set_google_env(settings.play_store);
@@ -566,8 +586,6 @@ impl App {
             shared_round: Arc::new(AtomicBool::new(false)),
             manual_sync_busy: false,
             lawnchair_installing: false,
-            it,
-            ime_busy: false,
             st,
             update_info: None,
             update_checking: false,
@@ -590,6 +608,18 @@ impl App {
             recording: false,
             record_busy: false,
             record_status: None,
+            kt,
+            keymaps: Arc::new(Mutex::new(keymap::KeymapStore::load())),
+            keymap_engine: None,
+            keymap_profile: 0,
+            keymap_mapping: 0,
+            keymap_app_pick: 0,
+            keymap_package_input: String::new(),
+            keymap_package_invalid: false,
+            keymap_capturing: false,
+            av_state: android_version::VersionUiState::default(),
+            av_pending: None,
+            avt,
         };
         // Cached app list: tiles show while Android is stopped
         // (clicking one boots Android, then launches it). The
@@ -709,66 +739,6 @@ impl App {
         });
     }
 
-    /// First-boot built-in Rime IME setup in the background:
-    /// install Trime, deploy full rime-ice, set default. The
-    /// status hint + log explain the first-open compile wait.
-    fn start_ime_setup(&mut self) {
-        if self.ime_busy
-            || !self.settings.ime_enabled
-            || (self.settings.ime_done
-                && self.settings.ime_storage_preset_done
-                && self.settings.ime_preset_v2_done
-                && self.settings.ime_preset_v3_done)
-        {
-            return;
-        }
-        let Some(rt) = self.runtime.clone() else { return };
-        self.ime_busy = true;
-        self.push_log(self.it.ime_ready_hint.clone());
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
-            let log = |line: String| {
-                let _ = tx.send(Msg::Log(line));
-                ctx.request_repaint();
-            };
-            let ok = ime::prepare_ime(&rt, &log);
-            let _ = tx.send(Msg::ImeDone(ok));
-            ctx.request_repaint();
-        });
-    }
-
-    /// Settings manual update: latest Trime + rime-ice from the
-    /// official GitHub repos, verified and redeployed.
-    fn start_ime_update(&mut self) {
-        if self.ime_busy {
-            return;
-        }
-        let Some(rt) = self.runtime.clone() else { return };
-        self.ime_busy = true;
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
-            let log = |line: String| {
-                let _ = tx.send(Msg::Log(line));
-                ctx.request_repaint();
-            };
-            let ok = match ime::update_ime(&rt, &log) {
-                Ok(()) => true,
-                Err(e) => {
-                    log(crate::i18n::log_fill(
-                        &crate::i18n::ime_log().log_failed,
-                        "error",
-                        &e,
-                    ));
-                    false
-                }
-            };
-            let _ = tx.send(Msg::ImeDone(ok));
-            ctx.request_repaint();
-        });
-    }
-
     fn status_name(&self) -> &'static str {
         match self.status {
             Status::NoRuntime => "no-runtime",
@@ -837,7 +807,8 @@ impl App {
         i18n::set_log_language(lang);
         self.t = i18n::strings(lang);
         self.lt = i18n::lab_strings(lang);
-        self.it = i18n::ime_strings(lang);
+        self.kt = i18n::keymap_strings(lang);
+        self.avt = i18n::android_version_strings(lang);
         self.st = support::strings(lang);
         self.yt = sync::strings(lang);
         self.settings.language = lang.code().to_string();
@@ -887,6 +858,53 @@ impl App {
             };
             let result = runtime::download_and_deploy(&url, &progress, &log);
             let _ = tx.send(Msg::Deployed(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Download (if needed) + switch Android version in the
+    /// background, mirroring start_runtime_download. Android
+    /// must already be stopped (the settings hook stops it
+    /// first via av_pending); the switch itself is
+    /// transactional in android_version::download_and_switch,
+    /// which persists Settings on success and rolls it back
+    /// on failure — the thread works on a Settings clone and
+    /// the result handler reloads from disk.
+    fn start_android_version_switch(&mut self, version: u32) {
+        if self.av_state.busy || self.status == Status::Deploying {
+            return;
+        }
+        self.av_state.busy = true;
+        self.av_state.busy_version = version;
+        self.av_state.progress = Some(download::Progress::default());
+        self.av_state.error = None;
+        self.av_state.confirm = None;
+        self.status = Status::Deploying;
+        let current = self.runtime.clone();
+        let mut settings = self.settings.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let log_tx = tx.clone();
+            let log_ctx = ctx.clone();
+            let log = move |line: String| {
+                let _ = log_tx.send(Msg::Log(line));
+                log_ctx.request_repaint();
+            };
+            let prog_tx = tx.clone();
+            let prog_ctx = ctx.clone();
+            let progress = move |p: download::Progress| {
+                let _ = prog_tx.send(Msg::RuntimeProgress(p));
+                prog_ctx.request_repaint();
+            };
+            let result = android_version::download_and_switch(
+                version,
+                current.as_ref(),
+                &mut settings,
+                &progress,
+                &log,
+            );
+            let _ = tx.send(Msg::AndroidVersionSwitched(result, version));
             ctx.request_repaint();
         });
     }
@@ -1057,6 +1075,7 @@ impl App {
         self.status = Status::Stopping;
         self.stop_shared_loop();
         self.stop_sync_loop();
+        self.stop_keymap_engine();
         self.recording = false;
         self.record_busy = false;
         // Keep the app list: tiles stay visible while stopped
@@ -1258,13 +1277,11 @@ impl App {
                 }
             });
         }
-        // Built-in Rime IME first-boot setup (background; the
-        // log/status hint covers the first-open compile wait).
-        self.start_ime_setup();
         if self.settings.shared_folder {
             self.start_shared_sync();
         }
         self.start_sync_loop();
+        self.start_keymap_engine();
         if self.settings.proxy_enabled {
             self.apply_proxy_now();
         }
@@ -1547,6 +1564,49 @@ impl App {
                 }
                 Msg::RuntimeProgress(p) => {
                     self.dl_progress = Some(p);
+                    if self.av_state.busy {
+                        self.av_state.progress = Some(p);
+                    }
+                }
+                Msg::AndroidVersionSwitched(result, _version) => {
+                    self.av_state.busy = false;
+                    self.av_state.progress = None;
+                    self.av_state.invalidate_installed();
+                    self.av_pending = None;
+                    match result {
+                        Ok(rt) => {
+                            self.av_state.error = None;
+                            // The switch persisted Settings on
+                            // disk; reload so version/path (and
+                            // first-boot flags) match exactly.
+                            self.settings = Settings::load();
+                            let lang = Lang::from_code(&self.settings.language);
+                            if lang != self.lang {
+                                self.set_language(lang);
+                            }
+                            self.runtime_path_input =
+                                self.settings.runtime_path.clone();
+                            self.runtime_path_invalid = false;
+                            self.runtime = Some(rt);
+                            self.status = Status::Stopped;
+                        }
+                        Err(e) => {
+                            // Settings were rolled back on disk;
+                            // surface the error in the version
+                            // box and redetect the runtime that
+                            // is still active. Status must leave
+                            // Deploying first or redetect no-ops.
+                            self.av_state.error = Some(e.clone());
+                            let line = self.fill(
+                                &self.avt.failed.clone(),
+                                "error",
+                                &e,
+                            );
+                            self.push_log(line);
+                            self.status = Status::Stopped;
+                            self.redetect();
+                        }
+                    }
                 }
                 Msg::Started(Ok(mut running)) if self.cleaning => {
                     // Window was closed while booting and the emulator
@@ -1571,6 +1631,13 @@ impl App {
                 Msg::Started(Ok(running)) => {
                     self.push_log(format!("GPU: {}", running.gpu));
                     self.running = Some(running);
+                    if self.av_pending.is_some() {
+                        // A version switch was requested while
+                        // Android was still booting (no handle
+                        // to stop yet): stop now, and the
+                        // Msg::Stopped handler runs the switch.
+                        self.stop_runtime();
+                    } else
                     // Lawnchair first, then boot is presented: if the
                     // user opted in and first-boot setup hasn't run,
                     // install Lawnchair + set it as default home
@@ -1608,10 +1675,15 @@ impl App {
                     self.pending = None;
                     self.push_log(e);
                     if self.cleaning {
+                        self.av_pending = None;
                         // Closed mid-boot and the start thread is done:
                         // nothing of ours is left running, close for real.
                         self.cleaning = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else if let Some(v) = self.av_pending.take() {
+                        // Boot failed, so Android is stopped:
+                        // a queued version switch can run now.
+                        self.start_android_version_switch(v);
                     }
                 }
                 Msg::Stopped => {
@@ -1619,8 +1691,13 @@ impl App {
                     let line = self.t.log_stopped.clone();
                     self.push_log(line);
                     if self.cleaning {
+                        self.av_pending = None;
                         self.cleaning = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else if let Some(v) = self.av_pending.take() {
+                        // Stop-then-switch: Android is fully
+                        // stopped, run the queued switch.
+                        self.start_android_version_switch(v);
                     }
                 }
                 Msg::Apps(Ok((apps, home))) => {
@@ -1712,27 +1789,6 @@ impl App {
                 Msg::Action(Err(e), _) => {
                     self.busy_action = false;
                     self.push_log(e);
-                }
-                Msg::ImeDone(ok) => {
-                    self.ime_busy = false;
-                    if ok
-                        && !(self.settings.ime_done
-                            && self.settings.ime_storage_preset_done
-                            && self.settings.ime_preset_v2_done
-                && self.settings.ime_preset_v3_done)
-                    {
-                        self.settings.ime_done = true;
-                        self.settings.ime_storage_preset_done = true;
-                        self.settings.ime_preset_v2_done = true;
-                        self.settings.ime_preset_v3_done = true;
-                        self.settings.save();
-                    }
-                    // IME must never appear as an app tile; the
-                    // grid filter already excludes IME packages,
-                    // refresh so a just-installed Trime is gone.
-                    if ok {
-                        self.refresh_apps();
-                    }
                 }
                 Msg::MagiskDone(result) => {
                     self.magisk_busy = false;
@@ -1842,6 +1898,8 @@ impl App {
                     i18n::set_log_language(lang);
                     self.t = i18n::strings(lang);
                     self.lt = i18n::lab_strings(lang);
+                    self.kt = i18n::keymap_strings(lang);
+                    self.avt = i18n::android_version_strings(lang);
                     self.st = support::strings(lang);
                     self.yt = sync::strings(lang);
                 }
@@ -2643,11 +2701,7 @@ impl App {
                 .replace("{speed}", &speed);
             ui.label(egui::RichText::new(label).size(13.5).color(pal.secondary));
             ui.add_space(6.0);
-            ui.add(
-                egui::ProgressBar::new(p.pct() as f32 / 100.0)
-                    .desired_height(8.0)
-                    .corner_radius(4),
-            );
+            progress_bar(ui, &pal, p.pct() as f32 / 100.0);
             if let Some(total) = p.total {
                 ui.add_space(4.0);
                 ui.label(
@@ -2715,16 +2769,16 @@ impl App {
                         }
                     } else {
                         let label = self.t.status_starting.clone();
-                        ui.add_enabled(false, egui::Button::new(label));
+                        ui.add_enabled_ui(false, |ui| soft_button(ui, &pal, &label));
                     }
                 }
                 Status::Stopping => {
                     let label = self.t.status_stopping.clone();
-                    ui.add_enabled(false, egui::Button::new(label));
+                    ui.add_enabled_ui(false, |ui| soft_button(ui, &pal, &label));
                 }
                 Status::Deploying => {
                     let label = self.t.status_deploying.clone();
-                    ui.add_enabled(false, egui::Button::new(label));
+                    ui.add_enabled_ui(false, |ui| soft_button(ui, &pal, &label));
                 }
                 Status::NoRuntime => {
                     let label = self.t.one_click_deploy.clone();
@@ -2743,7 +2797,7 @@ impl App {
             let search_w = (ui.available_width() * 0.38).clamp(120.0, 220.0);
             let mut edit = egui::TextEdit::singleline(&mut self.search)
                 .hint_text(hint)
-                .margin(egui::Margin::symmetric(14, 9))
+                .margin(egui::Margin::symmetric(button_style::PAD_X as i8, 10))
                 .desired_width(search_w);
             if rtl {
                 edit = edit.horizontal_align(egui::Align::Max);
@@ -2944,7 +2998,9 @@ impl App {
     fn settings_modal(&mut self, ctx: &egui::Context) {
         let pal = self.pal();
         let rtl = self.rtl();
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.keymap_capturing
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
             self.show_settings = false;
             return;
         }
@@ -2987,7 +3043,6 @@ impl App {
         let mut lab_geo_apply = false;
         let mut lab_record_toggle = false;
         let mut support_check = false;
-        let mut ime_update = false;
         let mut support_download = false;
         let mut support_feedback = false;
         let mut support_copy = false;
@@ -3063,7 +3118,7 @@ impl App {
                 );
                 let mut edit = egui::TextEdit::singleline(&mut self.settings_search)
                     .hint_text(self.t.search_settings.clone())
-                    .margin(egui::Margin::symmetric(14, 9))
+                    .margin(egui::Margin::symmetric(button_style::PAD_X as i8, 10))
                     .desired_width(nav_w - 32.0);
                 if rtl {
                     edit = edit.horizontal_align(egui::Align::Max);
@@ -3211,7 +3266,7 @@ impl App {
                                         &mut self.runtime_path_input,
                                     )
                                     .hint_text("D:\\DroidNest\\runtime")
-                                    .margin(egui::Margin::symmetric(14, 9))
+                                    .margin(egui::Margin::symmetric(button_style::PAD_X as i8, 10))
                                     .desired_width(170.0_f32.min(ui.available_width())),
                                 );
                                 let entered = resp.has_focus()
@@ -3234,6 +3289,73 @@ impl App {
                                     .color(pal.red),
                                 );
                                 ui.add_space(12.0);
+                            }
+                            // Android version (13 / 14 bundled /
+                            // 15): one unified box right after
+                            // the runtime-location row.
+                            {
+                                let pal_box = android_version::BoxPalette {
+                                    surface: pal.surface1,
+                                    border: pal.border,
+                                    text: pal.text,
+                                    secondary: pal.secondary,
+                                    muted: pal.muted,
+                                    accent_fill: pal.accent_fill,
+                                    accent_hover: pal.accent_hover,
+                                    control: pal.control,
+                                    control_hover: pal.control_hover,
+                                    red: pal.red,
+                                    border_strong: pal.border_strong,
+                                };
+                                let cur_ver = self
+                                    .runtime
+                                    .as_ref()
+                                    .and_then(|rt| {
+                                        android_version::version_for_api(
+                                            &rt.image.api,
+                                        )
+                                    })
+                                    .unwrap_or(self.settings.android_version);
+                                let cur_root = self
+                                    .runtime
+                                    .as_ref()
+                                    .map(|rt| rt.root.clone());
+                                if let Some(
+                                    android_version::VersionAction::Switch(v),
+                                ) = android_version::settings_ui(
+                                    ui,
+                                    &pal_box,
+                                    rtl,
+                                    &self.avt,
+                                    cur_ver,
+                                    cur_root.as_deref(),
+                                    &mut self.av_state,
+                                ) {
+                                    if matches!(
+                                        self.status,
+                                        Status::Starting
+                                            | Status::Ready
+                                            | Status::Stopping
+                                    ) {
+                                        // Stop first; Msg::Stopped
+                                        // runs the queued switch.
+                                        // While Starting there may
+                                        // be no handle to stop yet —
+                                        // Msg::Started then stops
+                                        // it as soon as it appears.
+                                        self.av_pending = Some(v);
+                                        self.stop_runtime();
+                                    } else if matches!(
+                                        self.status,
+                                        Status::Stopped | Status::NoRuntime
+                                    ) {
+                                        self.start_android_version_switch(v);
+                                    }
+                                    // Deploying: a runtime deploy
+                                    // or download owns the disk
+                                    // right now; the confirm is
+                                    // simply not acted on.
+                                }
                             }
                             let label = self.t.redetect.clone();
                             setting_row(ui, &pal, &label, None, rtl, |ui| {
@@ -3265,11 +3387,7 @@ impl App {
                                 });
                                 if self.downloading {
                                     let p = self.dl_progress.unwrap_or_default();
-                                    ui.add(
-                                        egui::ProgressBar::new(p.pct() as f32 / 100.0)
-                                            .desired_height(8.0)
-                                            .corner_radius(4),
-                                    );
+                                    progress_bar(ui, &pal, p.pct() as f32 / 100.0);
                                     ui.add_space(14.0);
                                 }
                                 if let Some(err) = self.dl_error.clone() {
@@ -3284,7 +3402,7 @@ impl App {
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.settings.runtime_url)
                                         .hint_text("https://…/runtime.zip")
-                                        .margin(egui::Margin::symmetric(14, 9))
+                                        .margin(egui::Margin::symmetric(button_style::PAD_X as i8, 10))
                                         .desired_width(240.0_f32.min(ui.available_width())),
                                 );
                                 if resp.changed() {
@@ -3355,43 +3473,6 @@ impl App {
                                 );
                                 ui.add_space(14.0);
                             }
-                            // Built-in Rime IME (Trime + full rime-ice)
-                            let label = self.it.ime_title.clone();
-                            let desc = self.it.ime_desc.clone();
-                            setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
-                                if toggle_switch(ui, &pal, &mut self.settings.ime_enabled, rtl).changed() {
-                                    changed = true;
-                                    if self.settings.ime_enabled {
-                                        // Re-enable = set up again next
-                                        // boot (or now, if running).
-                                        self.settings.ime_done = false;
-                                        self.settings.ime_storage_preset_done = false;
-                                        self.settings.ime_preset_v2_done = false;
-                                        self.settings.ime_preset_v3_done = false;
-                                        if self.status == Status::Ready {
-                                            ime_update = false;
-                                        }
-                                    }
-                                }
-                            });
-                            let label = if self.ime_busy {
-                                self.it.ime_updating.clone()
-                            } else {
-                                self.it.ime_update_btn.clone()
-                            };
-                            setting_row(ui, &pal, &label, None, rtl, |ui| {
-                                let btn = label.clone();
-                                if ui
-                                    .add_enabled_ui(
-                                        !self.ime_busy && self.status == Status::Ready,
-                                        |ui| soft_button(ui, &pal, &btn),
-                                    )
-                                    .inner
-                                    .clicked()
-                                {
-                                    ime_update = true;
-                                }
-                            });
                             let label = self.t.emu_minimized.clone();
                             let desc = self.t.emu_minimized_desc.clone();
                             setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
@@ -3431,7 +3512,8 @@ impl App {
                             let desc = self.t.memory_desc.clone();
                             setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
                                 if ui
-                                    .add(
+                                    .add_sized(
+                                        [button_style::VALUE_WIDTH, button_style::HEIGHT],
                                         egui::DragValue::new(&mut self.settings.memory_mb)
                                             .range(1024..=16384)
                                             .suffix(" MB"),
@@ -3445,7 +3527,8 @@ impl App {
                             let suffix = self.t.cores_suffix.clone();
                             setting_row(ui, &pal, &label, None, rtl, |ui| {
                                 if ui
-                                    .add(
+                                    .add_sized(
+                                        [button_style::VALUE_WIDTH, button_style::HEIGHT],
                                         egui::DragValue::new(&mut self.settings.cores)
                                             .range(1..=16)
                                             .suffix(suffix),
@@ -3829,7 +3912,8 @@ impl App {
                             );
                             setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
                                 if ui
-                                    .add(
+                                    .add_sized(
+                                        [button_style::VALUE_WIDTH, button_style::HEIGHT],
                                         egui::DragValue::new(&mut self.settings.proxy_port)
                                             .range(1..=65535),
                                     )
@@ -3840,7 +3924,7 @@ impl App {
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.settings.proxy_host)
                                         .hint_text("127.0.0.1")
-                                        .margin(egui::Margin::symmetric(14, 9))
+                                        .margin(egui::Margin::symmetric(button_style::PAD_X as i8, 10))
                                         .desired_width(150.0_f32.min(ui.available_width())),
                                 );
                                 if resp.changed() {
@@ -3907,7 +3991,8 @@ impl App {
                             );
                             setting_row(ui, &pal, &label, Some(&desc), rtl, |ui| {
                                 if ui
-                                    .add(
+                                    .add_sized(
+                                        [button_style::VALUE_WIDTH, button_style::HEIGHT],
                                         egui::DragValue::new(&mut self.settings.geo_lon)
                                             .range(-180.0..=180.0)
                                             .speed(0.01)
@@ -3918,7 +4003,8 @@ impl App {
                                     changed = true;
                                 }
                                 if ui
-                                    .add(
+                                    .add_sized(
+                                        [button_style::VALUE_WIDTH, button_style::HEIGHT],
                                         egui::DragValue::new(&mut self.settings.geo_lat)
                                             .range(-90.0..=90.0)
                                             .speed(0.01)
@@ -3993,14 +4079,14 @@ impl App {
                                     lab_record_toggle = true;
                                 }
                             });
+                            // Key mapping (per-app profiles +
+                            // editor; capture is Windows-only).
+                            self.keymap_editor(ui, &pal, rtl);
                         }
                     });
             });
         if support_check {
             self.start_update_check(true);
-        }
-        if ime_update {
-            self.start_ime_update();
         }
         if support_download {
             if let Some(info) = &self.update_info {
@@ -4235,6 +4321,534 @@ impl App {
             self.refresh_theme(ctx, true);
         }
     }
+    /// Start key-mapping capture (Windows polling; no-op
+    /// elsewhere). Safe to call on every present_ready.
+    fn start_keymap_engine(&mut self) {
+        if self.keymap_engine.is_some() {
+            return;
+        }
+        let Some(rt) = self.runtime.clone() else {
+            return;
+        };
+        let (w, h, _) = self.settings.screen();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.keymap_engine = keymap::spawn_engine(
+            rt,
+            self.keymaps.clone(),
+            (w, h),
+            move |line| {
+                let _ = tx.send(Msg::Log(line));
+                ctx.request_repaint();
+            },
+        );
+    }
+
+    fn stop_keymap_engine(&mut self) {
+        if let Some(engine) = self.keymap_engine.take() {
+            engine.stop();
+        }
+        self.keymap_capturing = false;
+    }
+
+    /// Key-mapping editor (Lab section): master toggle, per-app
+    /// profiles, mapping list, press-to-capture / dropdown key
+    /// pick, X/Y sliders and a tap-position preview. Same box
+    /// style as the rest of settings (radius-20 squircle card,
+    /// hairline, settings rows). Edits save to keymaps.json and
+    /// apply live through the shared store.
+    fn keymap_editor(&mut self, ui: &mut egui::Ui, pal: &Palette, rtl: bool) {
+        let kt = self.kt.clone();
+        let mut store = self
+            .keymaps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut dirty = false;
+
+        // Press-to-capture: the next key press in this window
+        // becomes the selected mapping's key. Esc cancels (the
+        // settings modal leaves Esc to us while capturing).
+        // Modifier-only keys (Shift/Control/Alt) come from the
+        // dropdown; egui reports them as modifiers, not keys.
+        if self.keymap_capturing {
+            let pressed: Vec<egui::Key> = ui.ctx().input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            ..
+                        } => Some(*key),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            for key in pressed {
+                self.keymap_capturing = false;
+                if key == egui::Key::Escape {
+                    break;
+                }
+                if let Some(name) = keymap::from_egui_key(key) {
+                    let pi = self.keymap_profile.min(store.profiles.len().saturating_sub(1));
+                    if let Some(profile) = store.profiles.get_mut(pi) {
+                        let mi = self
+                            .keymap_mapping
+                            .min(profile.mappings.len().saturating_sub(1));
+                        if mi < profile.mappings.len() {
+                            // One mapping per key: drop any other
+                            // mapping already using this key.
+                            let removed_before = profile.mappings[..mi]
+                                .iter()
+                                .filter(|m| m.key == name)
+                                .count();
+                            let mut idx = 0;
+                            profile.mappings.retain(|m| {
+                                let keep = idx == mi || m.key != name;
+                                idx += 1;
+                                keep
+                            });
+                            self.keymap_mapping = mi - removed_before;
+                            if let Some(m) =
+                                profile.mappings.get_mut(self.keymap_mapping)
+                            {
+                                m.key = name.to_string();
+                            }
+                            dirty = true;
+                        }
+                    }
+                }
+                break;
+            }
+            // Keep frames coming so the capture lands promptly.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+
+        heading_label(ui, &kt.title, 17.0, pal.text);
+        ui.add_space(10.0);
+        setting_row(ui, pal, &kt.enable, Some(&kt.desc), rtl, |ui| {
+            if toggle_switch(ui, pal, &mut store.enabled, rtl).changed() {
+                dirty = true;
+            }
+        });
+        if !keymap::capture_supported() {
+            wrap_label(
+                ui,
+                egui::RichText::new(kt.windows_only.clone())
+                    .size(13.0)
+                    .color(pal.secondary),
+            );
+            ui.add_space(12.0);
+        }
+
+        // App choices for a new profile: all-apps fallback, the
+        // home app, then every installed app by display name.
+        let mut app_choices: Vec<(String, String)> =
+            vec![(kt.all_apps.clone(), keymap::ALL_APPS.to_string())];
+        if let Some(home) = &self.home_app {
+            app_choices.push((
+                home.display_label(self.lang),
+                home.package.clone(),
+            ));
+        }
+        for app in &self.apps {
+            app_choices.push((app.display_label(self.lang), app.package.clone()));
+        }
+        self.keymap_app_pick = self.keymap_app_pick.min(app_choices.len() - 1);
+
+        squircle_card(ui, pal, false, |ui| {
+            // Add a profile: pick an installed app, or type a
+            // package id by hand.
+            ui.horizontal(|ui| {
+                let labels: Vec<String> =
+                    app_choices.iter().map(|(label, _)| label.clone()).collect();
+                if let Some(i) = cds_dropdown(
+                    ui,
+                    pal,
+                    "keymap-app-pick",
+                    240.0,
+                    &labels[self.keymap_app_pick].clone(),
+                    &labels,
+                    self.keymap_app_pick,
+                    rtl,
+                ) {
+                    self.keymap_app_pick = i;
+                }
+                if accent_button(ui, pal, &kt.add_profile).clicked() {
+                    let package = app_choices[self.keymap_app_pick].1.clone();
+                    if let Some(i) = store.ensure_profile(&package) {
+                        self.keymap_profile = i;
+                        self.keymap_mapping = 0;
+                        self.keymap_package_invalid = false;
+                        dirty = true;
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.keymap_package_input)
+                        .hint_text(kt.package_hint.clone())
+                        .margin(egui::Margin::symmetric(button_style::PAD_X as i8, 10))
+                        .desired_width(240.0_f32.min(ui.available_width())),
+                );
+                let entered = resp.has_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if soft_button(ui, pal, &kt.add_profile).clicked() || entered {
+                    let package = self.keymap_package_input.trim().to_string();
+                    match store.ensure_profile(&package) {
+                        Some(i) => {
+                            self.keymap_profile = i;
+                            self.keymap_mapping = 0;
+                            self.keymap_package_input.clear();
+                            self.keymap_package_invalid = false;
+                            dirty = true;
+                        }
+                        None => self.keymap_package_invalid = true,
+                    }
+                }
+            });
+            if self.keymap_package_invalid {
+                ui.add_space(8.0);
+                wrap_label(
+                    ui,
+                    egui::RichText::new(kt.invalid_package.clone())
+                        .size(13.0)
+                        .color(pal.red),
+                );
+            }
+            ui.add_space(14.0);
+
+            if store.profiles.is_empty() {
+                wrap_label(
+                    ui,
+                    egui::RichText::new(kt.no_profiles.clone())
+                        .size(13.5)
+                        .color(pal.secondary),
+                );
+                return;
+            }
+            self.keymap_profile =
+                self.keymap_profile.min(store.profiles.len() - 1);
+            let pi = self.keymap_profile;
+
+            // Profile picker + enable/delete.
+            let profile_labels: Vec<String> = store
+                .profiles
+                .iter()
+                .map(|p| {
+                    if p.package == keymap::ALL_APPS {
+                        kt.all_apps.clone()
+                    } else {
+                        let label = app_choices
+                            .iter()
+                            .find(|(_, pkg)| pkg == &p.package)
+                            .map(|(label, _)| label.clone());
+                        match label {
+                            Some(label) if label != p.package => {
+                                format!("{label} · {}", p.package)
+                            }
+                            _ => p.package.clone(),
+                        }
+                    }
+                })
+                .collect();
+            ui.horizontal(|ui| {
+                if let Some(i) = cds_dropdown(
+                    ui,
+                    pal,
+                    "keymap-profile-pick",
+                    280.0,
+                    &profile_labels[pi].clone(),
+                    &profile_labels,
+                    pi,
+                    rtl,
+                ) {
+                    self.keymap_profile = i;
+                    self.keymap_mapping = 0;
+                    self.keymap_capturing = false;
+                }
+                if soft_button(ui, pal, &kt.delete_profile).clicked() {
+                    store.profiles.remove(pi);
+                    self.keymap_profile = pi
+                        .min(store.profiles.len().saturating_sub(1));
+                    self.keymap_mapping = 0;
+                    self.keymap_capturing = false;
+                    dirty = true;
+                    return;
+                }
+            });
+            ui.add_space(10.0);
+            setting_row(ui, pal, &kt.profile_enabled, None, rtl, |ui| {
+                if toggle_switch(ui, pal, &mut store.profiles[pi].enabled, rtl)
+                    .changed()
+                {
+                    dirty = true;
+                }
+            });
+
+            // Mapping list (selectable rows, unified box style).
+            if store.profiles[pi].mappings.is_empty() {
+                wrap_label(
+                    ui,
+                    egui::RichText::new(kt.no_mappings.clone())
+                        .size(13.5)
+                        .color(pal.secondary),
+                );
+                ui.add_space(10.0);
+            } else {
+                self.keymap_mapping = self
+                    .keymap_mapping
+                    .min(store.profiles[pi].mappings.len() - 1);
+                let rows: Vec<(String, bool)> = store.profiles[pi]
+                    .mappings
+                    .iter()
+                    .map(|m| {
+                        (
+                            format!(
+                                "{}  →  {}% · {}%{}",
+                                m.key,
+                                (m.x * 100.0).round() as i32,
+                                (m.y * 100.0).round() as i32,
+                                if m.hold {
+                                    format!(" · {}", kt.hold)
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                            m.enabled,
+                        )
+                    })
+                    .collect();
+                for (i, (text, enabled)) in rows.iter().enumerate() {
+                    let width = ui.available_width();
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::Vec2::new(width, 44.0),
+                        egui::Sense::click(),
+                    );
+                    let selected = i == self.keymap_mapping;
+                    paint_squircle_rect(
+                        ui.painter(),
+                        rect,
+                        BOX_RADIUS,
+                        if selected { pal.selected } else { pal.surface1 },
+                        egui::Stroke::new(
+                            1.0_f32,
+                            if selected { pal.accent } else { pal.border },
+                        ),
+                    );
+                    let (tx, ta) = if rtl {
+                        (rect.right() - 18.0, egui::Align2::RIGHT_CENTER)
+                    } else {
+                        (rect.left() + 18.0, egui::Align2::LEFT_CENTER)
+                    };
+                    paint_fit(
+                        ui.painter(),
+                        egui::pos2(tx, rect.center().y),
+                        ta,
+                        text,
+                        egui::FontFamily::Proportional,
+                        14.0,
+                        11.0,
+                        rect.width() - 36.0,
+                        if *enabled { pal.text } else { pal.muted },
+                    );
+                    if resp.clicked() {
+                        self.keymap_mapping = i;
+                        self.keymap_capturing = false;
+                    }
+                    ui.add_space(8.0);
+                }
+            }
+            if accent_button(ui, pal, &kt.add_mapping).clicked() {
+                let used: Vec<String> = store.profiles[pi]
+                    .mappings
+                    .iter()
+                    .map(|m| m.key.clone())
+                    .collect();
+                if let Some(key) =
+                    keymap::ALL_KEYS.iter().find(|k| !used.contains(&k.to_string()))
+                {
+                    let n = store.profiles[pi].mappings.len() as f32;
+                    let pos = 0.5 + (n % 5.0 - 2.0) * 0.06;
+                    store.profiles[pi]
+                        .mappings
+                        .push(keymap::Mapping::new(key, pos, pos));
+                    self.keymap_mapping = store.profiles[pi].mappings.len() - 1;
+                    // Straight into press-to-capture for the new row.
+                    self.keymap_capturing = true;
+                    dirty = true;
+                }
+            }
+
+            // Selected mapping editor.
+            let mi = self.keymap_mapping;
+            if mi >= store.profiles[pi].mappings.len() {
+                return;
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let keys: Vec<String> =
+                    keymap::ALL_KEYS.iter().map(|k| k.to_string()).collect();
+                let current = store.profiles[pi].mappings[mi].key.clone();
+                let selected = keys.iter().position(|k| k == &current).unwrap_or(0);
+                if let Some(i) = cds_dropdown(
+                    ui,
+                    pal,
+                    "keymap-key-pick",
+                    170.0,
+                    &current,
+                    &keys,
+                    selected,
+                    rtl,
+                ) {
+                    let name = keys[i].clone();
+                    // One mapping per key (see capture path).
+                    let removed_before = store.profiles[pi].mappings[..mi]
+                        .iter()
+                        .filter(|m| m.key == name)
+                        .count();
+                    let mut idx = 0;
+                    store.profiles[pi].mappings.retain(|m| {
+                        let keep = idx == mi || m.key != name;
+                        idx += 1;
+                        keep
+                    });
+                    self.keymap_mapping = mi - removed_before;
+                    let mi = self.keymap_mapping;
+                    store.profiles[pi].mappings[mi].key = name;
+                    dirty = true;
+                }
+                let label = if self.keymap_capturing {
+                    kt.capturing.clone()
+                } else {
+                    kt.press_key.clone()
+                };
+                if soft_button(ui, pal, &label).clicked() {
+                    self.keymap_capturing = !self.keymap_capturing;
+                }
+            });
+            let mi = self.keymap_mapping;
+            ui.add_space(10.0);
+            for (axis, is_x) in [("X", true), ("Y", false)] {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(axis).size(14.0).color(pal.secondary),
+                    );
+                    ui.spacing_mut().slider_width =
+                        (ui.available_width() - 70.0).max(120.0);
+                    let m = &mut store.profiles[pi].mappings[mi];
+                    let mut pct = (if is_x { m.x } else { m.y }) * 100.0;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut pct, 0.0..=100.0)
+                                .suffix("%")
+                                .fixed_decimals(0),
+                        )
+                        .changed()
+                    {
+                        let v = (pct / 100.0).clamp(0.0, 1.0);
+                        if is_x {
+                            m.x = v;
+                        } else {
+                            m.y = v;
+                        }
+                        dirty = true;
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            // Tap-position preview: phone-shaped box, one dot
+            // per mapping; click/drag places the selected tap.
+            // Coordinates are physical screen coordinates, so the
+            // preview is never mirrored for RTL.
+            let (sw, sh, _) = self.settings.screen();
+            let avail = ui.available_width();
+            let pw = 200.0_f32.min(avail);
+            let ph = (pw * sh as f32 / sw.max(1) as f32).clamp(160.0, 360.0);
+            let (rect, resp) = ui.allocate_exact_size(
+                egui::Vec2::new(pw, ph),
+                egui::Sense::click_and_drag(),
+            );
+            paint_squircle_rect(
+                ui.painter(),
+                rect,
+                BOX_RADIUS,
+                pal.surface1,
+                egui::Stroke::new(1.0_f32, pal.border),
+            );
+            for (i, m) in store.profiles[pi].mappings.iter().enumerate() {
+                let center = egui::pos2(
+                    rect.left() + m.x * rect.width(),
+                    rect.top() + m.y * rect.height(),
+                );
+                let selected = i == mi;
+                if selected {
+                    ui.painter()
+                        .circle_stroke(center, 13.0, egui::Stroke::new(1.5_f32, pal.accent));
+                }
+                ui.painter().circle_filled(
+                    center,
+                    if selected { 9.0 } else { 6.0 },
+                    if m.enabled { pal.accent_fill } else { pal.muted },
+                );
+                ui.painter().text(
+                    center + egui::Vec2::new(0.0, -18.0),
+                    egui::Align2::CENTER_CENTER,
+                    &m.key,
+                    egui::FontId::proportional(11.0),
+                    pal.secondary,
+                );
+            }
+            if resp.clicked() || resp.dragged() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let m = &mut store.profiles[pi].mappings[mi];
+                    m.x = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    m.y = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                    dirty = true;
+                }
+            }
+            ui.add_space(12.0);
+            setting_row(ui, pal, &kt.hold, Some(&kt.hold_desc), rtl, |ui| {
+                if toggle_switch(
+                    ui,
+                    pal,
+                    &mut store.profiles[pi].mappings[mi].hold,
+                    rtl,
+                )
+                .changed()
+                {
+                    dirty = true;
+                }
+            });
+            setting_row(ui, pal, &kt.enabled, None, rtl, |ui| {
+                if toggle_switch(
+                    ui,
+                    pal,
+                    &mut store.profiles[pi].mappings[mi].enabled,
+                    rtl,
+                )
+                .changed()
+                {
+                    dirty = true;
+                }
+            });
+            if soft_button(ui, pal, &kt.delete).clicked() {
+                store.profiles[pi].mappings.remove(mi);
+                self.keymap_mapping = mi
+                    .min(store.profiles[pi].mappings.len().saturating_sub(1));
+                self.keymap_capturing = false;
+                dirty = true;
+            }
+        });
+        ui.add_space(12.0);
+        if dirty {
+            store.save();
+        }
+    }
+
     fn manual_page(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal();
         let rtl = self.rtl();
@@ -4759,7 +5373,7 @@ fn cds_dropdown(
 ) -> Option<usize> {
     let id = egui::Id::new(("cds-dropdown", id_salt));
     let width = desired_width.min(ui.available_width()).max(90.0);
-    let (rect, response) = ui.allocate_exact_size(egui::Vec2::new(width, 40.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::new(width, button_style::HEIGHT), egui::Sense::click());
     let mut open = ui.ctx().data_mut(|d| d.get_temp::<bool>(id).unwrap_or(false));
     if response.clicked() {
         open = !open;
@@ -4787,9 +5401,9 @@ fn cds_dropdown(
         ),
     );
     let (tx, ta) = if rtl {
-        (face.right() - 16.0, egui::Align2::RIGHT_CENTER)
+        (face.right() - button_style::PAD_X, egui::Align2::RIGHT_CENTER)
     } else {
-        (face.left() + 16.0, egui::Align2::LEFT_CENTER)
+        (face.left() + button_style::PAD_X, egui::Align2::LEFT_CENTER)
     };
     paint_fit(
         ui.painter(),
@@ -4797,7 +5411,7 @@ fn cds_dropdown(
         ta,
         selected_text,
         egui::FontFamily::Proportional,
-        14.0,
+        button_style::FONT_SIZE,
         11.0,
         face.width() - 52.0,
         pal.text,
@@ -4831,7 +5445,7 @@ fn cds_dropdown(
                 text_width(
                     ui.painter(),
                     o,
-                    egui::FontId::proportional(14.0),
+                    egui::FontId::proportional(button_style::FONT_SIZE),
                 )
             })
             .fold(0.0f32, f32::max);
@@ -4903,9 +5517,9 @@ fn cds_dropdown(
                                     paint_squircle(ui.painter(), row, CONTROL_RADIUS, pal.hover);
                                 }
                                 let (tx, ta) = if rtl {
-                                    (row.right() - 14.0, egui::Align2::RIGHT_CENTER)
+                                    (row.right() - button_style::FONT_SIZE, egui::Align2::RIGHT_CENTER)
                                 } else {
-                                    (row.left() + 14.0, egui::Align2::LEFT_CENTER)
+                                    (row.left() + button_style::FONT_SIZE, egui::Align2::LEFT_CENTER)
                                 };
                                 paint_fit(
                                     ui.painter(),
@@ -4913,7 +5527,7 @@ fn cds_dropdown(
                                     ta,
                                     option,
                                     egui::FontFamily::Proportional,
-                                    14.0,
+                                    button_style::FONT_SIZE,
                                     11.0,
                                     row.width() - 52.0,
                                     if i == selected { pal.text } else { pal.secondary },
@@ -5006,8 +5620,10 @@ fn shrink_center(rect: egui::Rect, scale: f32) -> egui::Rect {
     egui::Rect::from_center_size(rect.center(), rect.size() * scale)
 }
 
-/// Custom-painted CDS button: radius 8 (btn-md), height 32
-/// (h-control), hover shade lerp 150ms, press squish 0.975.
+/// Custom-painted button — THE one button style (button_style:
+/// height 38, radius 14, font 13.5, pad-x 18, min-width 80),
+/// hover shade lerp 150ms, press squish 0.975. Every action
+/// button in the app goes through here or mirrors these metrics.
 fn cds_button(
     ui: &mut egui::Ui,
     _pal: &Palette,
@@ -5021,16 +5637,18 @@ fn cds_button(
         ui.painter(),
         text,
         egui::FontFamily::Proportional,
-        13.5,
-        11.0,
-        (ui.available_width() - 36.0).max(40.0),
+        button_style::FONT_SIZE,
+        button_style::FONT_MIN,
+        (ui.available_width() - button_style::PAD_X * 2.0).max(40.0),
     );
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), font.clone(), text_color);
     let size = egui::Vec2::new(
-        (galley.size().x + 36.0).max(80.0_f32.min(ui.available_width())).min(ui.available_width()),
-        38.0,
+        (galley.size().x + button_style::PAD_X * 2.0)
+            .max(button_style::MIN_WIDTH.min(ui.available_width()))
+            .min(ui.available_width()),
+        button_style::HEIGHT,
     );
     let text = ellipsize(ui.painter(), text, font.clone(), size.x - 24.0);
     let text = text.as_str();
@@ -5044,7 +5662,7 @@ fn cds_button(
     paint_squircle_rect(
         ui.painter(),
         face,
-        CONTROL_RADIUS,
+        button_style::RADIUS,
         lerp_color(fill, fill_hover, hover_t),
         egui::Stroke::new(1.0_f32, stroke.unwrap_or(egui::Color32::TRANSPARENT)),
     );
@@ -5059,6 +5677,17 @@ fn cds_button(
 }
 
 /// Brand button: fill #c6613f, hover #d97757 (CDS fill-brand chain).
+fn progress_bar(ui: &mut egui::Ui, pal: &Palette, fraction: f32) {
+    button_style::progress_bar(
+        ui,
+        fraction,
+        pal.accent_fill,
+        pal.control_hover,
+        pal.border_strong,
+        pal.text,
+    );
+}
+
 fn accent_button(ui: &mut egui::Ui, pal: &Palette, text: &str) -> egui::Response {
     cds_button(
         ui,
@@ -5412,22 +6041,22 @@ fn segmented(
     let n = options.len();
     let visual_selected = if rtl { n - 1 - selected } else { selected };
     // Segment width fits the longest label (theme names vary a
-    // lot across 15 languages).
+    // lot across 16 languages).
     let seg_w = options
         .iter()
         .map(|label| {
             ui.painter()
                 .layout_no_wrap(
                     label.to_string(),
-                    egui::FontId::proportional(13.0),
+                    egui::FontId::proportional(button_style::FONT_SIZE),
                     pal.text,
                 )
                 .size()
                 .x
-                + 28.0
+                + button_style::PAD_X * 2.0
         })
         .fold(64.0f32, f32::max);
-    let height = 32.0;
+    let height = button_style::HEIGHT;
     let seg_w = seg_w.min(ui.available_width() / options.len() as f32);
     let total_w = seg_w * options.len() as f32;
     let (rect, response) =
@@ -5470,7 +6099,7 @@ fn segmented(
             egui::Align2::CENTER_CENTER,
             label,
             egui::FontFamily::Proportional,
-            13.0,
+            button_style::FONT_SIZE,
             10.5,
             seg.width() - 16.0,
             if i == selected {
@@ -5489,7 +6118,7 @@ fn segmented(
 
 // ---------- Onboarding (first run) ----------
 //
-// Step 1 language (15 languages, default English, applies
+// Step 1 language (16 languages, default English, applies
 // immediately to the whole UI), then welcome -> runtime setup
 // (download with progress, or same-folder package) -> options
 // (Play / Magisk / Lawnchair / theme) -> done. Same CDS design
@@ -5694,11 +6323,7 @@ impl App {
                                         };
                                         ui.label(egui::RichText::new(label).size(12.5).color(pal.muted));
                                         ui.add_space(4.0);
-                                        ui.add(
-                                            egui::ProgressBar::new(pct as f32 / 100.0)
-                                                .desired_height(8.0)
-                                                .corner_radius(4),
-                                        );
+                                        progress_bar(ui, &pal, pct as f32 / 100.0);
                                         ui.add_space(8.0);
                                     }
                                 }
@@ -5815,8 +6440,9 @@ fn install_fonts(ctx: &egui::Context) {
     );
     // Script subsets (Noto, OFL): Arabic (incl. Uyghur/Kazakh
     // letters + presentation forms), Bengali, Devanagari, and
-    // Latin/Cyrillic (Kazakh Cyrillic extras). Without these the
-    // new languages render as tofu boxes.
+    // Latin/Cyrillic (Kazakh Cyrillic extras, Azerbaijani ə/ğ/ı/ş
+    // — ə was missing from every bundled font before). Without
+    // these the new languages render as tofu boxes.
     for (name, bytes) in [
         ("noto-arabic", assets_b64::font_arabic()),
         ("noto-bengali", assets_b64::font_bengali()),
@@ -5953,8 +6579,8 @@ fn apply_visuals(ctx: &egui::Context, kind: ThemeKind) {
     );
     ctx.style_mut(|style| {
         style.spacing.item_spacing = egui::Vec2::new(10.0, 8.0);
-        style.spacing.button_padding = egui::Vec2::new(16.0, 8.0);
-        style.spacing.interact_size.y = 38.0;
+        style.spacing.button_padding = egui::Vec2::new(button_style::PAD_X, 8.0);
+        style.spacing.interact_size.y = button_style::HEIGHT;
         style.spacing.menu_margin = egui::Margin::same(6);
         style.animation_time = 0.15;
     });

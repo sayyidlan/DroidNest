@@ -1,4 +1,5 @@
-//! Native HTTP download (ureq + Windows SChannel via native-tls).
+//! HTTPS download (ureq; rustls + bundled Mozilla roots primary,
+//! OS-store native-tls fallback — see `agent`).
 //!
 //! No child process is spawned, so nothing can flash on screen.
 //! Downloads are resumable (Range request against the `.part`
@@ -21,10 +22,9 @@ use std::path::{Path, PathBuf};
 pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Cap for JSON/XML metadata bodies (GitHub release, Google repo).
 pub(crate) const MAX_API_BODY_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const USER_AGENT: &str = concat!("DroidNest/", env!("CARGO_PKG_VERSION"));
 
-pub(crate) fn agent() -> ureq::Agent {
-    // ureq defaults to the Rustls provider; we compiled native-tls
-    // (Windows SChannel), so select it explicitly.
+fn build_agent(provider: ureq::tls::TlsProvider, roots: ureq::tls::RootCerts) -> ureq::Agent {
     // https_only: no plaintext fetch and no redirect downgrade to
     // http, for every caller (runtime, Google, Lawnchair, Magisk,
     // update check). http_status_as_error off: callers check the
@@ -35,11 +35,82 @@ pub(crate) fn agent() -> ureq::Agent {
         .http_status_as_error(false)
         .tls_config(
             ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
+                .provider(provider)
+                .root_certs(roots)
                 .build(),
         )
         .build()
         .new_agent()
+}
+
+/// Primary TLS stack: rustls with the bundled Mozilla root
+/// store (webpki-roots). This deliberately does NOT depend on
+/// the OS certificate store. The previous stack — native-tls
+/// (Windows SChannel) with webpki roots injected as
+/// user-specified roots and built-in roots disabled — failed on
+/// a real Windows machine switching Android versions with
+/// "native-tls: unable to find any user-specified roots in the
+/// final cert chain" before any byte was downloaded. rustls
+/// verifies GitHub/Google chains identically on every OS.
+pub(crate) fn agent() -> ureq::Agent {
+    // ring provider, installed once; ignore "already installed".
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+    build_agent(
+        ureq::tls::TlsProvider::Rustls,
+        ureq::tls::RootCerts::WebPki,
+    )
+}
+
+/// Fallback TLS stack: native-tls (SChannel / Secure Transport /
+/// OpenSSL) trusting the OS certificate store. Covers networks
+/// where TLS is intercepted by a locally installed CA (Clash /
+/// antivirus / corporate proxy) that Mozilla roots rightly
+/// reject but the OS store was told to trust. Never the old
+/// webpki-into-SChannel combination that broke chain building.
+fn agent_fallback() -> ureq::Agent {
+    build_agent(
+        ureq::tls::TlsProvider::NativeTls,
+        ureq::tls::RootCerts::PlatformVerifier,
+    )
+}
+
+/// True for errors where the other TLS stack might succeed:
+/// certificate/TLS failures and connection-level IO. HTTP
+/// status, bad URI and timeouts are not retried (the fallback
+/// would hit the same wall and only double the wait).
+fn tls_fallback_worth_trying(e: &ureq::Error) -> bool {
+    matches!(
+        e,
+        ureq::Error::Tls(_) | ureq::Error::Io(_) | ureq::Error::ConnectionFailed
+    )
+}
+
+/// GET with TLS fallback: rustls+webpki first, OS-store
+/// native-tls second. Every network caller goes through here
+/// so a certificate-store problem on one stack can never again
+/// block runtime/version/update downloads outright. Both
+/// stacks verify certificates fully; there is no
+/// accept-invalid-certs path anywhere.
+pub(crate) fn http_get(
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let attempt = |agent: ureq::Agent| {
+        let mut req = agent.get(url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.call()
+    };
+    match attempt(agent()) {
+        Ok(resp) => Ok(resp),
+        Err(e) if tls_fallback_worth_trying(&e) => attempt(agent_fallback())
+            .map_err(|e2| format!("{e} (fallback TLS also failed: {e2})")),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Validate an https URL: scheme exactly https, a plain DNS host
@@ -246,12 +317,12 @@ fn download_resumable_inner(
         }
     }
 
-    let agent = agent();
-    let mut req = agent.get(url).header("User-Agent", concat!("DroidNest/", env!("CARGO_PKG_VERSION")));
+    let range = format!("bytes={have}-");
+    let mut headers: Vec<(&str, &str)> = vec![("User-Agent", USER_AGENT)];
     if have > 0 {
-        req = req.header("Range", &format!("bytes={have}-"));
+        headers.push(("Range", &range));
     }
-    let mut resp = req.call().map_err(|e| log_fill(&log_fill(&log_strings().err_failed, "what", "download"), "error", &e.to_string()))?;
+    let mut resp = http_get(url, &headers).map_err(|e| log_fill(&log_fill(&log_strings().err_failed, "what", "download"), "error", &e))?;
     let status = resp.status().as_u16();
     if status == 416 && have > 0 && may_restart {
         // Range not satisfiable: our .part does not match the
@@ -478,12 +549,14 @@ pub fn runtime_asset_base() -> &'static str {
 /// in order. Sizes and SHA-256 digests come from the API, so
 /// verification uses exact expected values, never guesses.
 fn fetch_release_body(url: &str) -> Result<String, String> {
-    let mut resp = agent()
-        .get(url)
-        .header("User-Agent", concat!("DroidNest/", env!("CARGO_PKG_VERSION")))
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| log_fill(&log_strings().err_release, "error", &e.to_string()))?;
+    let mut resp = http_get(
+        url,
+        &[
+            ("User-Agent", USER_AGENT),
+            ("Accept", "application/vnd.github+json"),
+        ],
+    )
+    .map_err(|e| log_fill(&log_strings().err_release, "error", &e))?;
     if resp.status().as_u16() != 200 {
         return Err(log_fill(
             &log_strings().err_http,
@@ -515,7 +588,48 @@ pub fn fetch_runtime_parts() -> Result<Vec<RuntimePart>, String> {
     }
 }
 
+/// True when the error is exactly "latest release has no such
+/// asset" — the one case where another source may be tried.
+/// Malformed metadata / missing digest / wrong host are NOT
+/// this: those fail closed and must never silently reroute.
+pub(crate) fn is_no_asset_error(err: &str) -> bool {
+    err == log_strings().err_no_asset
+}
+
+/// Release asset base name for an Android-version runtime
+/// package: `runtime-android13.zip` on Windows,
+/// `runtime-android13-linux.zip` / `-macos.zip` elsewhere (same
+/// per-OS rule as runtime_asset_base — a Windows package must
+/// never be offered to Linux/macOS). Split parts append
+/// `.part-NN` as usual.
+pub fn version_asset_base(slug: &str) -> String {
+    match crate::platform::os_key() {
+        "linux" => format!("runtime-android{slug}-linux.zip"),
+        "macos" => format!("runtime-android{slug}-macos.zip"),
+        _ => format!("runtime-android{slug}.zip"),
+    }
+}
+
+/// Fetch one Android-version runtime package from the latest
+/// GitHub release. No v1.0.0 fallback: that release predates
+/// version packages, and "asset absent" is a meaningful answer
+/// the caller may handle (Google system-image assembly).
+/// Size + SHA-256 verification is identical to the bundled
+/// runtime: digest-less or malformed assets fail closed.
+pub fn fetch_version_parts(slug: &str) -> Result<Vec<RuntimePart>, String> {
+    let body = fetch_release_body(RELEASE_API)?;
+    parse_runtime_parts_for(&body, &version_asset_base(slug))
+}
+
 pub fn parse_runtime_parts(json: &str) -> Result<Vec<RuntimePart>, String> {
+    parse_runtime_parts_for(json, runtime_asset_base())
+}
+
+/// parse_runtime_parts for an explicit asset base name (the
+/// Android-version packages). All validation is shared: exact
+/// name or `<base>.part-NN`, https on github.com only, exact
+/// size, well-formed SHA-256 digest required.
+pub fn parse_runtime_parts_for(json: &str, base: &str) -> Result<Vec<RuntimePart>, String> {
     if json.len() as u64 > MAX_API_BODY_BYTES {
         return Err(log_fill(&log_strings().err_release, "error", "release metadata too large"));
     }
@@ -528,7 +642,6 @@ pub fn parse_runtime_parts(json: &str) -> Result<Vec<RuntimePart>, String> {
     if assets.len() > 512 {
         return Err(log_fill(&log_strings().err_release, "error", "too many assets"));
     }
-    let base = runtime_asset_base();
     // (part index; None = single zip, part)
     let mut found: Vec<(Option<u32>, RuntimePart)> = Vec::new();
     for a in assets {
@@ -640,11 +753,8 @@ fn fetch_text(url: &str) -> Result<String, String> {
     // Google repository XML only: https + dl.google.com pinned.
     validate_https_url(url, Some(&["dl.google.com"]))
         .map_err(|e| log_fill(&log_strings().err_release, "error", &e))?;
-    let mut resp = agent()
-        .get(url)
-        .header("User-Agent", concat!("DroidNest/", env!("CARGO_PKG_VERSION")))
-        .call()
-        .map_err(|e| log_fill(&log_strings().err_release, "error", &e.to_string()))?;
+    let mut resp = http_get(url, &[("User-Agent", USER_AGENT)])
+        .map_err(|e| log_fill(&log_strings().err_release, "error", &e))?;
     if resp.status().as_u16() != 200 {
         return Err(log_fill(
             &log_strings().err_http,
@@ -784,11 +894,34 @@ pub fn fetch_google_components() -> Result<Vec<GoogleComponent>, String> {
             size,
         });
     }
+    out.push(fetch_google_system_image("34")?);
+    Ok(out)
+}
+
+/// Resolve Google's official google_apis_playstore system image
+/// for one API level and this host's ABI from the sys-img
+/// repository XML (dl.google.com, https pinned). Verified
+/// obtainable 2026-12-18: android-33 (x86_64-33_r09.zip,
+/// arm64-v8a-33_r09.zip) and android-35 (x86_64-35_r09.zip,
+/// arm64-v8a-35_r09.zip) are both listed, same as android-34.
+/// The exact size comes from Google's XML and is verified on
+/// download; Google publishes only a SHA-1 in this XML, which
+/// we do not verify (no SHA-1 in the dependency tree) — same
+/// trust level as the existing Linux/macOS Google deploy.
+/// Extension-level variants (android-35-ext15, page_size_16kb)
+/// are different package paths and are never picked: the path
+/// match is exact.
+pub fn fetch_google_system_image(api: &str) -> Result<GoogleComponent, String> {
+    let host_os = match crate::platform::os_key() {
+        "linux" => "linux",
+        "macos" => "macosx",
+        _ => "windows",
+    };
     let abi = crate::platform::host_abi();
     let sys_xml = fetch_text(
         "https://dl.google.com/android/repository/sys-img/google_apis_playstore/sys-img2-3.xml",
     )?;
-    let package = format!("system-images;android-34;google_apis_playstore;{abi}");
+    let package = format!("system-images;android-{api};google_apis_playstore;{abi}");
     let (file, size) = parse_google_archive(&sys_xml, &package, host_os, None)
         .ok_or_else(|| log_strings().err_no_asset)?;
     let url = format!(
@@ -796,18 +929,63 @@ pub fn fetch_google_components() -> Result<Vec<GoogleComponent>, String> {
     );
     validate_https_url(&url, Some(&["dl.google.com"]))
         .map_err(|e| log_fill(&log_strings().err_release, "error", &e))?;
-    out.push(GoogleComponent {
-        name: file.clone(),
+    Ok(GoogleComponent {
+        name: file,
         url,
         size,
-    });
-    Ok(out)
+    })
 }
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_fallback_only_for_tls_and_connection_errors() {
+        // Certificate/TLS and connection failures may succeed on
+        // the OS-store stack; HTTP status / bad URI must not
+        // retry (same wall, double wait).
+        assert!(tls_fallback_worth_trying(&ureq::Error::Tls(
+            "unable to find any user-specified roots in the final cert chain"
+        )));
+        assert!(tls_fallback_worth_trying(&ureq::Error::ConnectionFailed));
+        assert!(tls_fallback_worth_trying(&ureq::Error::Io(
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "bad cert")
+        )));
+        assert!(!tls_fallback_worth_trying(&ureq::Error::StatusCode(404)));
+        assert!(!tls_fallback_worth_trying(&ureq::Error::BadUri(
+            "x".into()
+        )));
+        assert!(!tls_fallback_worth_trying(&ureq::Error::HostNotFound));
+    }
+
+    /// Manual live check (network): both TLS stacks must verify
+    /// GitHub and Google. Run with
+    /// `cargo test live_tls -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_tls_github_and_google() {
+        for url in [
+            RELEASE_API,
+            "https://dl.google.com/android/repository/sys-img/google_apis_playstore/sys-img2-3.xml",
+        ] {
+            let resp = http_get(url, &[("User-Agent", USER_AGENT)]).unwrap();
+            // 403 = GitHub unauthenticated rate limit; either way
+            // TLS verified and HTTP answered.
+            assert!(matches!(resp.status().as_u16(), 200 | 403), "{url}");
+            // Fallback stack alone must also verify.
+            let resp = agent_fallback()
+                .get(url)
+                .header("User-Agent", USER_AGENT)
+                .call()
+                .unwrap();
+            assert!(
+                matches!(resp.status().as_u16(), 200 | 403),
+                "fallback {url}"
+            );
+        }
+    }
 
     #[test]
     fn parse_split_parts_with_digests() {
@@ -854,6 +1032,50 @@ mod tests {
         let parts = parse_runtime_parts(&json).unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].name, base);
+    }
+
+    #[test]
+    fn version_asset_parts_parse_and_fail_closed() {
+        // Catalog asset names: plain on Windows, per-OS suffix
+        // elsewhere; never the bundled runtime.zip name.
+        let base13 = version_asset_base("13");
+        assert!(base13.starts_with("runtime-android13"));
+        assert!(base13.ends_with(".zip"));
+        assert_ne!(base13, runtime_asset_base());
+        assert!(version_asset_base("15").starts_with("runtime-android15"));
+        let d = "e".repeat(64);
+        let json = format!(
+            r#"{{"assets":[
+            {{"name":"runtime.zip","size":500,"browser_download_url":"https://github.com/x/z","digest":"sha256:{d}"}},
+            {{"name":"{base13}.part-01","size":200,"browser_download_url":"https://github.com/x/1","digest":"sha256:{d}"}},
+            {{"name":"{base13}.part-00","size":300,"browser_download_url":"https://github.com/x/0","digest":"sha256:{d}"}}
+        ]}}"#
+        );
+        let parts = parse_runtime_parts_for(&json, &base13).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].name, format!("{base13}.part-00"));
+        // Absent version asset -> the no-asset error specifically
+        // (caller may fall back to Google); a digest-less version
+        // asset is a hard failure, not "absent".
+        let absent = parse_runtime_parts_for(r#"{"assets":[]}"#, &base13).unwrap_err();
+        assert!(is_no_asset_error(&absent));
+        let bad = format!(
+            r#"{{"assets":[{{"name":"{base13}","size":100,"browser_download_url":"https://github.com/x/z"}}]}}"#
+        );
+        let err = parse_runtime_parts_for(&bad, &base13).unwrap_err();
+        assert!(!is_no_asset_error(&err));
+        // Wrong-OS version package is not this OS's asset.
+        let other = if base13.contains("-linux") || base13.contains("-macos") {
+            "runtime-android13.zip".to_string()
+        } else {
+            "runtime-android13-linux.zip".to_string()
+        };
+        let json = format!(
+            r#"{{"assets":[{{"name":"{other}","size":100,"browser_download_url":"https://github.com/x/z","digest":"sha256:{d}"}}]}}"#
+        );
+        assert!(is_no_asset_error(
+            &parse_runtime_parts_for(&json, &base13).unwrap_err()
+        ));
     }
 
     #[test]

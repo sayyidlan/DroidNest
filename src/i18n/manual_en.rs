@@ -28,7 +28,8 @@ pub static MANUAL: &[(&str, &str)] = &[
          Install apps: drop an APK file anywhere on the DroidNest window, or use Choose APK file on the Install APK page. \
          Android boots automatically if needed, and the app list refreshes after installing.\n\n\
          Stop: press Stop, or close the DroidNest window. Emulator, QEMU and adb processes are all cleaned up.\n\n\
-         Search: the search box on the Apps page filters by name or package.",
+         Search: the search box on the Apps page filters by name or package.\n\n\
+         Typing: use your computer keyboard directly in the Android window, or tap the on-screen keyboard (the stock Google Pinyin / Gboard).",
     ),
     (
         "4. The runtime package: download, verify, repair",
@@ -51,8 +52,8 @@ pub static MANUAL: &[(&str, &str)] = &[
         "6. Themes and languages",
         "Two themes only: Warm Sun (light) and Deep Night (dark). By default they switch with your clock (07:00–19:00 Warm Sun, otherwise Deep Night); \
          turn auto off in Settings → Display to choose manually.\n\n\
-         15 interface languages: English, 中文， Deutsch, Español, Français, Português, Русский, Italiano, ئۇيغۇرچە, বাংলা, हिन्दी, \
-         Bahasa Melayu, Қазақша, قازاقشا, العربية. Pick one in setup step 1, or change anytime in Settings → Display → Language; it applies immediately. \
+         16 interface languages: English, 中文， Deutsch, Español, Français, Português, Русский, Italiano, ئۇيغۇرچە, বাংলা, हिन्दी, \
+         Bahasa Melayu, Қазақша, قازاقشا, العربية, Azərbaycan dili. Pick one in setup step 1, or change anytime in Settings → Display → Language; it applies immediately. \
          Arabic, Uyghur and Kazakh (Arabic script) are right-to-left: the whole layout mirrors — sidebar on the right, text right-aligned.",
     ),
     (

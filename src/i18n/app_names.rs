@@ -7,7 +7,7 @@
 //! apps are not in this table and keep their real device label.
 //!
 //! Column order in every row matches `Lang::ALL`:
-//! En, Zh, De, Es, Fr, Pt, Ru, It, Ug, Bn, Hi, Ms, Kk, KkArab, Ar.
+//! En, Zh, De, Es, Fr, Pt, Ru, It, Ug, Bn, Hi, Ms, Kk, KkArab, Ar, Az.
 
 use super::Lang;
 
@@ -28,80 +28,95 @@ fn idx(lang: Lang) -> usize {
         Lang::Kk => 12,
         Lang::KkArab => 13,
         Lang::Ar => 14,
+        Lang::Az => 15,
     }
 }
 
-type Row = [&'static str; 15];
+type Row = [&'static str; 16];
 
 const PLAY_STORE: Row = [
     "Play Store", "Play 商店", "Play Store", "Play Store", "Play Store",
     "Play Store", "Google Play", "Play Store", "Play دۇكىنى", "Play স্টোর",
     "Play Store", "Play Store", "Play дүкені", "Play ٴدٴۇكەنى", "متجر Play",
+    "Play Store",
 ];
 const SETTINGS: Row = [
     "Settings", "设置", "Einstellungen", "Ajustes", "Paramètres",
     "Configurações", "Настройки", "Impostazioni", "تەڭشەكلەر", "সেটিংস",
     "सेटिंग्स", "Tetapan", "Баптаулар", "ٴباپتاۋلار", "الإعدادات",
+    "Parametrlər",
 ];
 const MAPS: Row = [
     "Maps", "地图", "Maps", "Mapas", "Maps",
     "Mapas", "Карты", "Maps", "خەرىتە", "মানচিত্র",
     "मानचित्र", "Peta", "Карталар", "كارتالار", "الخرائط",
+    "Xəritələr",
 ];
 const PHOTOS: Row = [
     "Photos", "相册", "Fotos", "Fotos", "Photos",
     "Fotos", "Фото", "Foto", "رەسىملەر", "ছবি",
     "फ़ोटो", "Foto", "Суреттер", "سۋرەتتەر", "الصور",
+    "Şəkillər",
 ];
 const CALENDAR: Row = [
     "Calendar", "日历", "Kalender", "Calendario", "Calendrier",
     "Calendário", "Календарь", "Calendario", "كالېندار", "ক্যালেন্ডার",
     "कैलेंडर", "Kalendar", "Күнтізбе", "كٴۇنتٴىزبە", "التقويم",
+    "Təqvim",
 ];
 const CLOCK: Row = [
     "Clock", "时钟", "Uhr", "Reloj", "Horloge",
     "Relógio", "Часы", "Orologio", "سائەت", "ঘড়ি",
     "घड़ी", "Jam", "Сағат", "ساعات", "الساعة",
+    "Saat",
 ];
 const CALCULATOR: Row = [
     "Calculator", "计算器", "Rechner", "Calculadora", "Calculatrice",
     "Calculadora", "Калькулятор", "Calcolatrice", "ھېسابلىغۇچ", "ক্যালকুলেটর",
     "कैलकुलेटर", "Kalkulator", "Калькулятор", "كالكۋلياتور", "الآلة الحاسبة",
+    "Kalkulyator",
 ];
 const CONTACTS: Row = [
     "Contacts", "通讯录", "Kontakte", "Contactos", "Contacts",
     "Contatos", "Контакты", "Contatti", "ئالاقىلىشىلار", "পরিচিতি",
     "संपर्क", "Kenalan", "Байланыстар", "بايلانىستار", "جهات الاتصال",
+    "Kontaktlar",
 ];
 const CONTACTS_ALT: Row = [
     "Contacts", "联系人", "Kontakte", "Contactos", "Contacts",
     "Contatos", "Контакты", "Contatti", "ئالاقىلىشىلار", "পরিচিতি",
     "संपर्क", "Kenalan", "Байланыстар", "بايلانىستار", "جهات الاتصال",
+    "Kontaktlar",
 ];
 const MESSAGES: Row = [
     "Messages", "信息", "Nachrichten", "Mensajes", "Messages",
     "Mensagens", "Сообщения", "Messaggi", "ئۇچۇرلار", "বার্তা",
     "संदेश", "Mesej", "Хабарлар", "حابارلار", "الرسائل",
+    "Mesajlar",
 ];
 const PHONE: Row = [
     "Phone", "电话", "Telefon", "Teléfono", "Téléphone",
     "Telefone", "Телефон", "Telefono", "تېلېفون", "ফোন",
     "फ़ोन", "Telefon", "Телефон", "تەلەفون", "الهاتف",
+    "Telefon",
 ];
 const CAMERA: Row = [
     "Camera", "相机", "Kamera", "Cámara", "Appareil photo",
     "Câmera", "Камера", "Fotocamera", "كامېرا", "ক্যামেরা",
     "कैमरा", "Kamera", "Камера", "كامەرا", "الكاميرا",
+    "Kamera",
 ];
 const DRIVE: Row = [
     "Drive", "云端硬盘", "Drive", "Drive", "Drive",
     "Drive", "Диск", "Drive", "بۇلۇت", "ড্রাইভ",
     "ड्राइव", "Drive", "Диск", "ديسك", "درايف",
+    "Drive",
 ];
 const FILES: Row = [
     "Files", "文件", "Dateien", "Archivos", "Fichiers",
     "Arquivos", "Файлы", "File", "ھۆججەتلەر", "ফাইল",
     "फ़ाइल", "Fail", "Файлдар", "فايلدار", "الملفات",
+    "Fayllar",
 ];
 const WELLBEING: Row = [
     "Digital Wellbeing", "数字健康", "Digital Wellbeing", "Bienestar digital",
@@ -109,22 +124,26 @@ const WELLBEING: Row = [
     "Benessere digitale", "رەقەملىك ساغلاملىق", "ডিজিটাল সুস্থতা",
     "डिजिटल वेलबीइंग", "Kesejahteraan Digital", "Цифрлық әл-ауқат",
     "ساندىق ٴال-اۋقات", "الرفاهية الرقمية",
+    "Rəqəmsal rifah",
 ];
 const SIM_TOOLKIT: Row = [
     "SIM Toolkit", "SIM 工具包", "SIM-Toolkit", "Kit de herramientas SIM",
     "Boîte à outils SIM", "Kit de ferramentas SIM", "SIM-меню", "Toolkit SIM",
     "SIM قوراللىرى", "SIM টুলকিট", "SIM टूलकिट", "Kit Alat SIM",
     "SIM құралдары", "SIM قۇرالدارى", "أدوات SIM",
+    "SIM alətlər dəsti",
 ];
 const RESTORE: Row = [
     "Restore", "恢复", "Wiederherstellen", "Restaurar", "Restaurer",
     "Restaurar", "Восстановление", "Ripristino", "ئەسلىگە كەلتۈرۈش", "পুনরুদ্ধার",
     "पुनर्स्थापना", "Pulihkan", "Қалпына келтіру", "قالپىنا كەلتٴىرۋ", "الاستعادة",
+    "Bərpa",
 ];
 const FEEDBACK: Row = [
     "Feedback", "反馈", "Feedback", "Comentarios", "Commentaires",
     "Feedback", "Отзыв", "Feedback", "پىكىر", "মতামত",
     "फ़ीडबैक", "Maklum balas", "Кері байланыс", "كەرى بايلانىس", "الملاحظات",
+    "Rəy",
 ];
 const DEVICE_HEALTH: Row = [
     "Device Health", "设备健康", "Geräteintegrität", "Salud del dispositivo",
@@ -132,11 +151,13 @@ const DEVICE_HEALTH: Row = [
     "Integrità del dispositivo", "ئۈسكۈنە ساغلاملىقى", "ডিভাইসের অবস্থা",
     "डिवाइस की स्थिति", "Kesihatan Peranti", "Құрылғы күйі",
     "قۇرىلعى كٴۇيٴى", "حالة الجهاز",
+    "Cihazın vəziyyəti",
 ];
 const WECHAT: Row = [
     "WeChat", "微信", "WeChat", "WeChat", "WeChat",
     "WeChat", "WeChat", "WeChat", "WeChat", "WeChat",
     "WeChat", "WeChat", "WeChat", "WeChat", "WeChat",
+    "WeChat",
 ];
 
 /// Localized name for a well-known package, or None for
@@ -197,6 +218,7 @@ pub fn locale_candidates(lang: Lang) -> &'static [&'static str] {
         Lang::Kk => &["kk", "kk-KZ"],
         Lang::KkArab => &["kk-Arab", "kk"],
         Lang::Ar => &["ar", "ar-EG", "ar-SA"],
+        Lang::Az => &["az", "az-AZ"],
     }
 }
 
@@ -219,7 +241,7 @@ mod tests {
             known_app_label("com.android.settings", Lang::En),
             Some("Settings")
         );
-        // Every known package has a non-empty name in all 15.
+        // Every known package has a non-empty name in all 16.
         for pkg in [
             "com.android.vending",
             "com.android.settings",

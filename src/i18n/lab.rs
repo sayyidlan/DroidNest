@@ -1,4 +1,4 @@
-//! Lab （实验室） UI + log strings in all 15 languages.
+//! Lab （实验室） UI + log strings in all 16 languages.
 //! Same pattern as log.rs: raw tables in lab_a/lab_b/lab_c,
 //! display-ready (shaped) copies out.
 
@@ -60,6 +60,7 @@ pub fn lab_strings(lang: Lang) -> LabStrings {
         Lang::Ar => super::lab_c::ar(),
         Lang::Ug => super::lab_c::ug(),
         Lang::KkArab => super::lab_c::kk_arab(),
+        Lang::Az => super::az::lab_az(),
     };
     LabStrings::from_raw(raw, lang.rtl())
 }

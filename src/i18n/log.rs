@@ -1,4 +1,4 @@
-//! Log / background-error message templates in all 15 languages.
+//! Log / background-error message templates in all 16 languages.
 //!
 //! Background threads (emulator, runtime deploy, adb, download)
 //! produce log lines and error strings far from the UI. They read
@@ -35,6 +35,7 @@ pub fn current() -> Lang {
         12 => Lang::Kk,
         13 => Lang::KkArab,
         14 => Lang::Ar,
+        15 => Lang::Az,
         _ => Lang::En,
     }
 }
@@ -103,6 +104,7 @@ pub fn log() -> LogStrings {
         Lang::Ar => super::log_c::ar(),
         Lang::Ug => super::log_c::ug(),
         Lang::KkArab => super::log_c::kk_arab(),
+        Lang::Az => super::az::log_az(),
     };
     LogStrings::from_raw(raw, lang.rtl())
 }

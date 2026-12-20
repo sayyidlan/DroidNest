@@ -6,7 +6,7 @@
     <a href="https://github.com/sayyidlan/DroidNest/releases"><img src="https://img.shields.io/github/v/release/sayyidlan/DroidNest?label=Release&style=flat-square" alt="Release"></a>
     <a href="https://github.com/sayyidlan/DroidNest/releases"><img src="https://img.shields.io/github/downloads/sayyidlan/DroidNest/total?style=flat-square" alt="Downloads"></a>
     <img src="https://img.shields.io/badge/Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-x64-0078D6?style=flat-square" alt="Windows · Linux · macOS">
-    <img src="https://img.shields.io/badge/Android-14-3DDC84?style=flat-square" alt="Android 14">
+    <img src="https://img.shields.io/badge/Android-11--17-3DDC84?style=flat-square" alt="Android 11 to 17">
     <img src="https://img.shields.io/badge/Rust-native-DEA584?style=flat-square" alt="Rust native">
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow?style=flat-square" alt="License: MIT"></a>
   </p>
@@ -30,7 +30,7 @@ egui/eframe，暖色编辑风格主题（暖阳浅色 / 深夜深色，
 在 [GitHub Releases](https://github.com/sayyidlan/DroidNest/releases)
 下载（标签 `v1.1.1`）：
 
-- Windows：[`DroidNest.exe`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest.exe)（约 10 MB）+ [`runtime.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/runtime.zip)（约 1.49 GB 安卓运行时，已内置中文输入法；应用/一行安装会自动取）
+- Windows：[`DroidNest.exe`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest.exe)（约 11 MB）+ [`runtime.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/runtime.zip)（约 1.5 GB 安卓运行时；应用/一行安装会自动取）
 - Linux x86_64：[`DroidNest_1.1.1_amd64.deb`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest_1.1.1_amd64.deb)（Debian/Ubuntu）或 [`DroidNest-v1.1.1-linux-x86_64.tar.gz`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-v1.1.1-linux-x86_64.tar.gz)（任意发行版）或 [`DroidNest-1.1.1-x86_64.AppImage`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-1.1.1-x86_64.AppImage)（AppImage，免安装）
 - macOS（Apple Silicon + Intel）：[`DroidNest-1.1.1-macos-universal.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-1.1.1-macos-universal.zip)（通用 `.app`；发布页也有 arm64/x86_64 单独包）
 
@@ -95,21 +95,36 @@ Windows 的 `runtime.zip` 不能在 Linux 上跑，所以首次启动时应用�
 - **Play 商店默认就有** — Android 14 Google Play 镜像，登录就能
   正常装应用。实验室开关可以切回纯 AOSP。
 - **Magisk 一键 root** — 自动修补，可逆开关。
-- **中文输入法内置** — 同文输入法加完整雾凇拼音词库，首次启动自动装好，雾凇拼音已启用为默认方案，不用过设置向导、不用手动添加语言
-  并设为默认键盘；设置里可随时检查更新。第一次打开键盘要编译词库，
-  可能等一分钟。
+- **键盘** — 直接用电脑键盘在安卓窗口打字，或用系统自带屏幕键盘（谷歌拼音/Gboard）。
+- **按键映射（Windows）** — 像 BlueStacks 那样把键盘按键映射成
+  安卓屏幕上的点击，在设置 → 实验室里编辑；每个应用一份配置，
+  还有一份「全部应用」兜底配置，当前配置会跟随安卓前台应用自动
+  切换。映射可以是点按，也可以是固定 0.6 秒的长按。只有安卓窗口
+  在前台时映射才生效，而且按键不会被吞掉，安卓本身照样收到按键。
+  Linux 和 macOS 有编辑器、能保存配置，但按键捕获还没做。
+- **安卓版本可选** — 安卓 14 是自带的；安卓 11、12、12L、13、15、16、16.1 和 17（最新版） 可以在
+  设置 → 运行时与环境里下载（每个约 1.4–2.3 GB）并切换。切换前会先
+  停止安卓，下载校验通过后才会动任何东西；每个版本的应用和数据
+  各自独立保留、互不删除，切回来就是你离开时的样子。不过应用
+  不会跨版本带过去，想在另一个版本里用就得在那边重新装。安卓
+  其他版本的单独资源包还没上传到 GitHub Releases，所以现在是下载
+  谷歌官方的 Play 系统镜像，再和自带的模拟器组装成该版本
+  （适用 Android SDK 许可条款）。
 - **实验室** — 谷歌环境开关、Magisk、共享文件夹、音频、驱动选项、
-  剪贴板/通知同步、备份/恢复、代理、手柄、定位模拟、录屏，
-  都在设置里。
+  剪贴板/通知同步、备份/恢复、代理、手柄、定位模拟、录屏、
+  按键映射，都在设置里。
 
 代理说明：实验室的代理选项是配合你电脑上已经在跑的本地 Clash/mihomo（或其他）代理用的，DroidNest 只是把安卓指向那个本地端口。它不内置代理、节点或订阅，也与 Clash/mihomo 没有关联；代理需要你自己提供并运行。
 
 - 应用列表真实名字真实图标、拖放安装 APK、GPU 加速自动降级、
   摄像头和音频、双向共享文件夹、全屏（F11）、Lawnchair 桌面、
-  浅色/深色主题按时间自动切换、15 种界面语言含 RTL 支持。
+  浅色/深色主题按时间自动切换、16 种界面语言（含阿塞拜疆语）含 RTL 支持。
 
 **说清楚的限制：** 每个应用独立窗口在 v1.1.1 还没做 — 应用在安卓桌面窗口
-里打开。单应用窗口在路线图上。
+里打开，单应用窗口在路线图上。按键映射的捕获目前只有 Windows 有
+（Linux/macOS 只有编辑器和保存的配置），「长按」映射是固定 0.6 秒，
+不是按住不放。其他安卓版本 各自保留独立的应用和数据，切换不会删
+任何东西，但应用不会在版本之间搬家。
 
 它复用 Electron 版的运行时布局和安卓数据，所以如果你已经在用
 DroidNest v0.6.18，装好的应用和数据都会保留。也可以独立使用：
@@ -137,9 +152,17 @@ v1.1.1 更新：运行时位置会被记住（挪动 exe 不再找不到运行�
 一条 ×N，窗口纠正动作每个状态只记一次；模拟器窗口开机就在
 屏幕内、回到你上次放的位置，不再一半跑到屏幕外；所有卡片、
 弹窗和设置行统一成同一种框体风格（同圆角、同边框、同内边距），
-两个主题一致；中文输入法内置（同文 + 完整雾凇拼音词库，首次
-启动设为默认键盘，谷歌拼音移除，设置里可手动更新）；设置滑动
-恢复流畅。
+两个主题一致；设置滑动恢复流畅。阿塞拜疆语
+（Azərbaycan dili）成为第 16 种界面语言，界面、手册、设置、
+日志全翻译。新增按键映射（设置 → 实验室），把键盘按键映射成
+屏幕点击，每个应用一份配置加一份全部应用兜底，点按或固定 0.6 秒
+长按，只在安卓窗口前台时生效，按键捕获目前只有 Windows，
+Linux/macOS 有编辑器和保存的配置；还可以切换安卓版本
+（设置 → 运行时与环境）：安卓 14 自带，安卓 11、12、12L、13、15、16、16.1 和 17（最新版） 作为独立
+运行时下载、每个约 1.4–2.3 GB，切换前先停止安卓，每个版本的应用和
+数据各自独立保留、切回来原样恢复，但应用不会跨版本带过去。
+其他安卓版本 的单独资源包还没上传到 GitHub Releases，所以这两个
+版本现在由谷歌官方 Play 系统镜像加自带模拟器组装而成。
 
 v1.1.0 更新（2026-12-13）：
 
@@ -229,7 +252,8 @@ v1.0.0 更新：
   窗口大小都不会溢出卡片或滑到按钮下面（所有步骤共用有界布局）。
 - **任何地方都不弹黑框。** Lawnchair 下载以前用 PowerShell
   Invoke-WebRequest，会在引导时弹出带进度条的可见黑框。现在
-  下载是原生 HTTP（ureq + Windows SChannel），完全没有子进程，
+  下载是原生 HTTPS（ureq + rustls 内置 Mozilla 根证书，系统证书库
+  TLS 作回退），完全没有子进程，
   引导界面里显示百分比进度。剩下的每个子进程（adb、模拟器、
   taskkill、PowerShell CIM 进程列表）都走 `hidden_command`
   （CREATE_NO_WINDOW）；CIM 调用还加 `-WindowStyle Hidden`
@@ -446,8 +470,5 @@ MIT。基于 WinDroid 项目（Electron 版，其本身 fork 自
 ApkStart，MIT），署名保留在 LICENSE 里。与 Microsoft 或
 Google 没有关联。
 
-内置的第三方开源组件按各自许可证分发：同文输入法 Trime
-（GPL-3.0，https://github.com/osfans/trime）与雾凇拼音 rime-ice
-（GPL-3.0，https://github.com/iDvel/rime-ice）未经修改地包含在
-资源包 `runtime/ime/` 里，源码见上述仓库。Lawnchair
+内置的第三方开源组件按各自许可证分发：Lawnchair
 （Apache-2.0）在首次运行时从其官方发布下载。

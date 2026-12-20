@@ -6,7 +6,7 @@
     <a href="https://github.com/sayyidlan/DroidNest/releases"><img src="https://img.shields.io/github/v/release/sayyidlan/DroidNest?label=Release&style=flat-square" alt="Release"></a>
     <a href="https://github.com/sayyidlan/DroidNest/releases"><img src="https://img.shields.io/github/downloads/sayyidlan/DroidNest/total?style=flat-square" alt="Downloads"></a>
     <img src="https://img.shields.io/badge/Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-x64-0078D6?style=flat-square" alt="Windows · Linux · macOS">
-    <img src="https://img.shields.io/badge/Android-14-3DDC84?style=flat-square" alt="Android 14">
+    <img src="https://img.shields.io/badge/Android-11--17-3DDC84?style=flat-square" alt="Android 11 to 17">
     <img src="https://img.shields.io/badge/Rust-native-DEA584?style=flat-square" alt="Rust native">
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow?style=flat-square" alt="License: MIT"></a>
   </p>
@@ -30,7 +30,7 @@ auto-switching by time of day).
 Get it from [GitHub Releases](https://github.com/sayyidlan/DroidNest/releases)
 (tag `v1.1.1`):
 
-- Windows: [`DroidNest.exe`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest.exe) (~10 MB) + [`runtime.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/runtime.zip) (~1.49 GB Android runtime, now with the built-in Chinese keyboard; the app/installer fetch it automatically)
+- Windows: [`DroidNest.exe`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest.exe) (~11 MB) + [`runtime.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/runtime.zip) (~1.5 GB Android runtime; the app/installer fetch it automatically)
 - Linux x86_64: [`DroidNest_1.1.1_amd64.deb`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest_1.1.1_amd64.deb) (Debian/Ubuntu) or [`DroidNest-v1.1.1-linux-x86_64.tar.gz`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-v1.1.1-linux-x86_64.tar.gz) (any distro) or [`DroidNest-1.1.1-x86_64.AppImage`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-1.1.1-x86_64.AppImage) (AppImage, no install)
 - macOS (Apple Silicon + Intel): [`DroidNest-1.1.1-macos-universal.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-1.1.1-macos-universal.zip)
   (universal `.app`; arm64/x86_64 packages also on the release page)
@@ -97,25 +97,46 @@ the same as Linux. Settings/Android data:
 - **Play Store by default** — Android 14 Google Play image; sign in and
   install apps normally. A Lab switch flips back to plain AOSP.
 - **Magisk root, one click** — automatic patching, reversible toggle.
-- **Chinese input built in** — Trime （同文） with the full rime-ice
-  （雾凇拼音） dictionary, installed and set as the default keyboard on
-  first start, with 雾凇拼音 already enabled as the default schema —
-  no setup wizard, no manual language adding; update it any time in
-  Settings. First keyboard open compiles the dictionary and may take
-  a minute.
+- **Keyboard** — type with your computer keyboard directly in the Android window, or use the stock on-screen keyboard (Google Pinyin / Gboard).
+- **Key mapping (Windows)** — BlueStacks-style: map keyboard keys to
+  taps on the Android screen in Settings → Lab, with one profile per
+  app plus an all-apps fallback profile; the active profile follows
+  the Android foreground app automatically. A mapping can be a tap or
+  a fixed 0.6-second long-press. Mappings only fire while the Android
+  window is focused, and keys are never swallowed — Android still
+  receives the keypress too. On Linux and macOS the editor and saved
+  profiles are there, but key capture is not available yet.
+- **Choose your Android version** — Android 14 is bundled; Android 13
+  and Android 15 can be downloaded (about 1.4–2.3 GB each) and switched to
+  in Settings → Runtime & environment. Android stops before switching,
+  downloads are verified before anything changes, and each version
+  keeps its own apps and data side by side: switching never deletes
+  them, and switching back restores that version exactly as you left
+  it. Apps are not carried across versions, though — install an app
+  again inside the other version if you want it there. Separate
+  Other Android versions packages are not on GitHub Releases yet, so DroidNest
+  downloads Google's official Play system image for that version and
+  assembles it with the bundled emulator (Android SDK license terms
+  apply).
 - **Lab** — Google environment switch, Magisk, shared folder, audio,
   driver options, clipboard/notification sync, backup/restore, proxy,
-  gamepad, location simulation and screen recording in Settings.
+  gamepad, location simulation, screen recording and key mapping in
+  Settings.
 
 Proxy note: the Lab proxy option works with a local Clash/mihomo (or other) proxy already running on your computer — DroidNest only points Android at that local port. It does not include a proxy, nodes, or a subscription, and it is not affiliated with Clash/mihomo. You provide and run your own proxy.
 - App list with real names/icons, drag-and-drop APK install, GPU
   acceleration with automatic fallback, camera & audio, two-way shared
   folder, fullscreen (F11), Lawnchair home screen, light/dark themes
-  auto-switching by time of day, 15 UI languages with RTL support.
+  auto-switching by time of day, 16 UI languages (incl. Azerbaijani)
+  with RTL support.
 
-**Honest limit:** per-app independent windows are not in v1.1.1 yet —
-apps open inside the Android desktop window. Per-app windows are on
-the roadmap.
+**Honest limits:** Per-app independent windows are not in v1.1.1 yet —
+apps open inside the Android desktop window; per-app windows are on
+the roadmap. Key-mapping capture is Windows-only for now (Linux/macOS
+get the editor and saved profiles), and a "hold" mapping is a fixed
+0.6-second long-press, not press-until-release. Other Android versions each
+keep separate apps and data — nothing is deleted when you switch, but
+apps do not move between versions.
 
 It reuses the Electron build's runtime layout and Android data, so if you
 already run DroidNest v0.6.18, your installed apps and data carry over.
@@ -148,10 +169,21 @@ one ×N entry and window-enforcement actions log once per state
 change; the emulator window starts on-screen at the position you
 left it instead of half off-screen; every card, dialog, popup and
 settings row now shares one box style (same radius, border and
-padding) in both themes; Chinese input is built in (Trime + full
-rime-ice dictionary, set as the default keyboard on first start,
-stock Google Pinyin removed, manual update in Settings);
-settings scrolling is smooth again.
+padding) in both themes; settings scrolling is smooth again. Azerbaijani (Azərbaycan
+dili) is the 16th UI language, with the full UI, manual, settings
+and log translated. Key mapping
+(Settings → Lab) maps keyboard keys to screen taps with per-app
+profiles and an all-apps fallback, tap or fixed 0.6-second
+long-press, firing only while the Android window is focused — key
+capture is Windows-only, while Linux/macOS get the editor and saved
+profiles; and you can switch Android versions (Settings → Runtime &
+environment): Android 14 is bundled, Android 11, 12, 12L, 13, 15, 16, 16.1 and 17 (newest) download as
+separate runtimes of about 1.4–2.3 GB each, Android stops before
+switching, and every version keeps its own apps and data preserved
+separately — switching back restores them, but apps are not carried
+across versions. The separate Other Android versions packages are not on
+GitHub Releases yet, so those versions are assembled from Google's
+official Play system image plus the bundled emulator.
 
 v1.1.0 changes (2026-12-13): auto-update check, one-click feedback
 with auto-written issue, clipboard sync, notification forwarding,
@@ -241,7 +273,8 @@ Earlier v1.0.0 changes:
 - **No console window popups, anywhere.** The Lawnchair download
   used to spawn PowerShell Invoke-WebRequest, which popped a visible
   console with a progress bar during onboarding. Downloads are now
-  native HTTP (ureq + Windows SChannel), no child process at all,
+  native HTTPS (ureq + rustls with bundled Mozilla roots, OS-store
+  TLS as fallback), no child process at all,
   with percent progress in the onboarding UI. Every remaining spawn
   (adb, emulator, taskkill, the PowerShell CIM process listing)
   goes through `hidden_command` (CREATE_NO_WINDOW); the CIM call
@@ -505,9 +538,5 @@ First boot after the rename is cold (snapshot invalidated).
 MIT. Based on the WinDroid project (Electron build, itself a fork of
 ApkStart by RoutineMiku, MIT). Not affiliated with Microsoft or Google.
 
-Bundled third-party open-source components, under their own licenses:
-Trime （同文输入法， GPL-3.0, https://github.com/osfans/trime) and
-rime-ice （雾凇拼音， GPL-3.0, https://github.com/iDvel/rime-ice) are
-included in the runtime package (`runtime/ime/`) unmodified; their
-source is available at those repositories. Lawnchair (Apache-2.0) is
+Bundled third-party open-source components, under their own licenses: Lawnchair (Apache-2.0) is
 downloaded from its official release on first run.

@@ -81,13 +81,13 @@ pub fn pick_asset<'a>(assets: &'a [(String, String)], os: &str, arch: &str) -> O
 /// Query GitHub for the latest release. Ok(None) = up to date.
 pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let agent = crate::download::agent();
-    let mut resp = agent
-        .get(&url)
-        .header("User-Agent", &format!("DroidNest/{CURRENT_VERSION}"))
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| e.to_string())?;
+    let mut resp = crate::download::http_get(
+        &url,
+        &[
+            ("User-Agent", crate::download::USER_AGENT),
+            ("Accept", "application/vnd.github+json"),
+        ],
+    )?;
     if resp.status().as_u16() != 200 {
         return Err(format!("update check HTTP {}", resp.status().as_u16()));
     }
@@ -621,6 +621,19 @@ fn issue_strings(lang: Lang) -> IssueStrings {
             exp_generic: "يكتمل الإجراء دون أخطاء.",
             attach: "أرفق ملف droidnest-feedback-*.zip المصدَّر بهذه الـ issue (الإعدادات ← ملاحظات).",
         },
+        Lang::Az => IssueStrings {
+            summary: "Xülasə", happened: "Nə baş verdi (jurnaldan avtomatik doldurulub)",
+            steps: "Təkrarlama addımları",
+            steps_body: "1. DroidNest-i açın\n2. <!-- Xatırlayırsınızsa, kliklədiyiniz hərəkəti əlavə edin -->",
+            expected: "Gözlənilən", actual: "Faktiki", diagnostics: "Diaqnostika",
+            auto_note: "Bu təsviri DroidNest jurnaldan avtomatik yazdı. Göndərməzdən əvvəl yoxlayın.",
+            no_error: "Jurnalda aydın xəta tapılmadı (vəziyyət: {status}).",
+            exp_crash: "DroidNest çökmür və istifadə oluna bilən qalır.",
+            exp_boot: "Android normal şəkildə ana ekrana açılır.",
+            exp_download: "Yükləmə uğurla tamamlanır.",
+            exp_generic: "Hərəkət xətasız tamamlanır.",
+            attach: "Zəhmət olmasa ixrac edilmiş droidnest-feedback-*.zip faylını əlavə edin (Parametrlər → Rəy).",
+        },
         Lang::En => IssueStrings {
             summary: "Summary", happened: "What happened (auto-filled from the log)",
             steps: "Steps to reproduce",
@@ -726,7 +739,7 @@ pub fn install_crash_hook() {
     }));
 }
 
-// ---------- localized strings (15 languages) ----------
+// ---------- localized strings (16 languages) ----------
 
 pub struct SupportStrings {
     pub auto_update: String,
@@ -1061,6 +1074,24 @@ fn raw(lang: Lang) -> Raw {
             copied: "تم نسخ التشخيص.",
             feedback_saved: "تم الحفظ في {path} — أرفقه بالـ issue.",
             feedback_failed: "فشل التصدير: {error}",
+        },
+        Lang::Az => Raw {
+            auto_update: "Yeniləmələri yoxla",
+            auto_update_desc: "Başlanğıcda GitHub Releases yoxlanılır. Heç nə özü quraşdırılmır.",
+            check_update: "İndi yoxla",
+            checking: "Yoxlanılır…",
+            up_to_date: "Ən son versiyadasınız.",
+            update_available: "DroidNest {version} mövcuddur.",
+            download_update: "Yüklə",
+            dismiss: "Sonra",
+            update_failed: "Yeniləmə yoxlaması alınmadı: {error}",
+            feedback: "Rəy / problem bildir",
+            feedback_desc: "Jurnal zip-i ixrac edir və əvvəlcədən doldurulmuş GitHub issue açır. Jurnallar istifadəçi adları və e-poçtlardan təmizlənir; heç nə avtomatik yüklənmir. Təsvir jurnaldan sizin üçün yazılır — sadəcə yoxlayıb göndərin.",
+            feedback_btn: "Jurnalları ixrac et və issue aç",
+            copy_diag: "Diaqnostikanı köçür",
+            copied: "Diaqnostika köçürüldü.",
+            feedback_saved: "{path} saxlanıldı — issue-ya əlavə edin.",
+            feedback_failed: "Rəy ixracı alınmadı: {error}",
         },
     }
 }
