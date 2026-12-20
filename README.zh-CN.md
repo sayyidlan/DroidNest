@@ -30,7 +30,7 @@ egui/eframe，暖色编辑风格主题（暖阳浅色 / 深夜深色，
 在 [GitHub Releases](https://github.com/sayyidlan/DroidNest/releases)
 下载（标签 `v1.1.1`）：
 
-- Windows：[`DroidNest.exe`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest.exe)（约 11 MB）+ [`runtime.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/runtime.zip)（约 1.5 GB 安卓运行时；应用/一行安装会自动取）
+- Windows：[`DroidNest.exe`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest.exe)（约 11 MB）+ [`runtime.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/runtime.zip)（约 1.74 GB 安卓运行时；应用/一行安装会自动取）
 - Linux x86_64：[`DroidNest_1.1.1_amd64.deb`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest_1.1.1_amd64.deb)（Debian/Ubuntu）或 [`DroidNest-v1.1.1-linux-x86_64.tar.gz`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-v1.1.1-linux-x86_64.tar.gz)（任意发行版）或 [`DroidNest-1.1.1-x86_64.AppImage`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-1.1.1-x86_64.AppImage)（AppImage，免安装）
 - macOS（Apple Silicon + Intel）：[`DroidNest-1.1.1-macos-universal.zip`](https://github.com/sayyidlan/DroidNest/releases/download/v1.1.1/DroidNest-1.1.1-macos-universal.zip)（通用 `.app`；发布页也有 arm64/x86_64 单独包）
 
