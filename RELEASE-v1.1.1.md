@@ -4,11 +4,11 @@ Android with Play Store and root — on Windows, Linux and macOS. Like WSA, but 
 
 Formerly WinDroid — renamed because it is no longer Windows-only. Website: https://droidnest.us.ci/
 
-DroidNest is written in Rust. Native code, no Electron. Starts fast, uses little memory. The whole app is about 5 MB; the Android runtime is a separate download.
+DroidNest is written in Rust. Native code, no Electron. Starts fast, uses little memory. The whole app is about 11 MB; the Android runtime is a separate download.
 
 ## Download
 
-- `DroidNest.exe` — Windows app (~10 MB; README and LICENSE are separate assets on this release)
+- `DroidNest.exe` — Windows app (~11 MB; README and LICENSE are separate assets on this release)
 - `runtime.zip` — Windows Android runtime, about 1.74 GB (the app and one-line installer fetch it automatically; no `runtime/ime/` folder needed)
 - `DroidNest-v1.1.1-linux-x86_64.tar.gz` — Linux x86_64 app (runtime downloads on first launch)
 - `DroidNest_1.1.1_amd64.deb` — Linux Debian/Ubuntu package
@@ -31,7 +31,7 @@ DroidNest is written in Rust. Native code, no Electron. Starts fast, uses little
 - **Keyboard** — type with your computer keyboard directly in the Android window, or use the stock on-screen keyboard (Google Pinyin / Gboard). Installs that had the earlier built-in Trime keyboard get Google Pinyin restored as default and Trime removed on first boot.
 - **Azerbaijani (Azərbaycan dili)** — the 16th UI language, with the full UI, manual, settings, Lab and log translated; pick it in setup step 1 or Settings → Display → Language.
 - **Key mapping** — BlueStacks-style key-to-tap mapping in Settings → Lab: one profile per app plus an all-apps fallback, the active profile follows the Android foreground app, and each mapping is a tap or a fixed 0.6-second long-press. Mappings only fire while the Android window is focused and keys are never swallowed. Key capture is Windows-only for now; Linux and macOS get the editor and saved profiles.
-- **Android version choice** — Android 14 is bundled; Android 13 and Android 15 download as separate runtimes (about 1.4–2.3 GB each) from Settings → Runtime & environment. Android stops before switching and downloads are verified before anything changes. Each version keeps its own apps and data preserved separately — switching never deletes them and switching back restores that version exactly — but apps are not carried across versions. Separate Other Android versions packages are not on GitHub Releases yet, so DroidNest downloads Google's official Play system image for that version and assembles it with the bundled emulator (Android SDK license terms apply).
+- **Android version choice** — Android 14 is bundled; Android 11, 12, 12L, 13, 15, 16, 16.1 and 17 (the latest) download as separate runtimes (about 1.4–2.3 GB each) from Settings → Runtime & environment. Android stops before switching and downloads are verified before anything changes. Each version keeps its own apps and data preserved separately — switching never deletes them and switching back restores that version exactly — but apps are not carried across versions. Separate Other Android versions packages are not on GitHub Releases yet, so DroidNest downloads Google's official Play system image for that version and assembles it with the bundled emulator (Android SDK license terms apply).
 
 Proxy note: the Lab proxy option works with a local Clash/mihomo (or other) proxy already running on your computer — DroidNest only points Android at that local port. It does not include a proxy, nodes, or a subscription, and it is not affiliated with Clash/mihomo. You provide and run your own proxy.
 
@@ -65,11 +65,11 @@ Proxy note: the Lab proxy option works with a local Clash/mihomo (or other) prox
 
 DroidNest v1.1.1 — Windows、Linux、macOS 上的安卓，像 WSA，但自带 Play 商店和 root。原名 WinDroid，因为不再只有 Windows 版所以改名。官网 https://droidnest.us.ci/
 
-这一版用 Rust 编写。原生代码，没有 Electron，启动快，占用小。软件本体约 5MB，安卓资源包单独下载。
+这一版用 Rust 编写。原生代码，没有 Electron，启动快，占用小。软件本体约 11MB，安卓资源包单独下载。
 
 ### 下载
 
-- `DroidNest.exe` — Windows 软件本体（约 10 MB；说明和 LICENSE 是本发布页的单独资产）
+- `DroidNest.exe` — Windows 软件本体（约 11 MB；说明和 LICENSE 是本发布页的单独资产）
 - `runtime.zip` — Windows 安卓资源包，约 1.74GB（应用和一行安装会自动取；不再需要 `runtime/ime/` 文件夹）
 - `DroidNest-v1.1.1-linux-x86_64.tar.gz` — Linux x86_64 版（首次启动自动下载资源包）
 - `DroidNest_1.1.1_amd64.deb` — Linux Debian/Ubuntu 安装包
